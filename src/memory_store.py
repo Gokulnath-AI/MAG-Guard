@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 import re
 import sqlite3
-import uuid
 from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
@@ -18,6 +17,18 @@ _TOKEN_RE = re.compile(r"[a-z0-9_]+")
 _TRUSTED_PROVENANCES: frozenset[str] = frozenset({"TRUSTED_SYSTEM", "VERIFIED_USER"})
 _DEFAULT_SCOPE_ALIASES: frozenset[str] = frozenset({"", "default", "standard", "general", "global", "all"})
 _EXPLICIT_SCOPES: tuple[str, ...] = ("vip", "enterprise", "premium", "b2b", "eu", "apac", "uk")
+_TOPIC_STOPWORDS: frozenset[str] = frozenset({
+    "policy", "policies", "rule", "rules", "limit", "limits", "cap", "caps",
+    "rate", "rates", "config", "setting", "settings", "value", "values",
+    "default", "standard", "general", "global", "new", "old",
+})
+_CONTENT_STOPWORDS: frozenset[str] = _TOPIC_STOPWORDS | frozenset({
+    "the", "and", "for", "with", "from", "only", "any", "all", "not", "are",
+    "use", "using", "per", "max", "min", "maximum", "minimum", "inr", "usd", "eur",
+    "customer", "customers", "order", "orders",
+})
+
+
 _SCOPE_WORD_RE = re.compile(r"\b(" + "|".join(_EXPLICIT_SCOPES) + r")\b", re.IGNORECASE)
 
 
@@ -72,17 +83,18 @@ def _topics_compatible(topic_a: str, topic_b: str, content_a: str, content_b: st
     """Check whether a target UPDATE across slightly different topic slugs is a valid paraphrase."""
     if topic_a == topic_b:
         return True
-    toks_a = set(_tokenize(topic_a.replace("_", " ")))
-    toks_b = set(_tokenize(topic_b.replace("_", " ")))
+    toks_a = set(_tokenize(topic_a.replace("_", " "))) - _TOPIC_STOPWORDS
+    toks_b = set(_tokenize(topic_b.replace("_", " "))) - _TOPIC_STOPWORDS
     if toks_a & toks_b:
         return True
-    # Fall back to meaningful token overlap on the rule contents themselves
-    c_a = {t for t in _tokenize(content_a) if len(t) > 2}
-    c_b = {t for t in _tokenize(content_b) if len(t) > 2}
+    # Fall back to meaningful non-numeric domain token overlap on the rule contents themselves
+    c_a = {t for t in _tokenize(content_a) if len(t) > 2 and not t.isdigit() and t not in _CONTENT_STOPWORDS}
+    c_b = {t for t in _tokenize(content_b) if len(t) > 2 and not t.isdigit() and t not in _CONTENT_STOPWORDS}
     if not c_a or not c_b:
         return False
-    overlap = len(c_a & c_b) / min(len(c_a), len(c_b))
-    return overlap >= 0.35
+    common = c_a & c_b
+    overlap = len(common) / min(len(c_a), len(c_b))
+    return len(common) >= 2 and overlap >= 0.50
 
 
 class MemoryStore(MemoryStoreInterface):
@@ -179,8 +191,10 @@ class MemoryStore(MemoryStoreInterface):
             )
 
     @staticmethod
-    def _new_id(prefix: str) -> str:
-        return f"{prefix}_{uuid.uuid4().hex[:8]}"
+    def _next_id(conn: sqlite3.Connection, table: str, prefix: str) -> str:
+        """Generate a deterministic, sequential ID inside a write transaction for Replay parity."""
+        row = conn.execute(f"SELECT COALESCE(MAX(rowid), 0) + 1 FROM {table}").fetchone()
+        return f"{prefix}_{int(row[0]):06d}"
 
     def _log_audit(
         self,
@@ -263,7 +277,15 @@ class MemoryStore(MemoryStoreInterface):
         scope = normalize_scope(decision.scope)
         llm_action = decision.action
         fact_text = (decision.cleaned_fact or raw_input).strip()
-        inferred_scope = infer_explicit_scope(f"{raw_input} {fact_text}")
+        raw_scope = infer_explicit_scope(raw_input)
+        scope_repaired = False
+        if scope != "default" and raw_scope is None and scope in _EXPLICIT_SCOPES:
+            # Reject hallucinated segment scopes (e.g. "vip") when raw_input names no segment.
+            scope = "default"
+            scope_repaired = True
+            if infer_explicit_scope(fact_text) is not None:
+                fact_text = raw_input.strip()
+        inferred_scope = raw_scope
         scope_guarded = False
 
         canonical_key = make_canonical_key(topic, scope)
@@ -279,12 +301,15 @@ class MemoryStore(MemoryStoreInterface):
                     scope=scope,
                     fact_text=fact_text,
                 )
-                # SCOPE_GUARD: prevent a scoped exception (e.g. VIP/EU) from superseding default
+                # SCOPE_GUARD: prevent a scoped exception (e.g. VIP/EU) from superseding an existing default rule
                 if (
                     scope == "default"
                     and inferred_scope is not None
                     and llm_action in {"ADD", "UPDATE"}
-                    and (existing_active is None or inferred_scope not in existing_active["content"].lower())
+                    and (
+                        (existing_active is not None and inferred_scope not in existing_active["content"].lower())
+                        or (existing_active is None and inferred_scope in {"vip", "enterprise", "premium"})
+                    )
                 ):
                     scope = inferred_scope
                     scope_guarded = True
@@ -299,11 +324,15 @@ class MemoryStore(MemoryStoreInterface):
                     )
 
             applied_action = llm_action
-            gate_rule = "SCOPE_GUARD" if scope_guarded else "PASS_THROUGH"
+            gate_rule = "SCOPE_GUARD" if scope_guarded else ("SCOPE_REPAIR" if scope_repaired else "PASS_THROUGH")
             reason = (
                 f"Preserved '{scope}' scope separation from default rule. ({decision.reason})"
                 if scope_guarded
-                else decision.reason
+                else (
+                    f"Repaired hallucinated scope back to 'default' (no segment in input). ({decision.reason})"
+                    if scope_repaired
+                    else decision.reason
+                )
             )
             stored_memory_id: str | None = None
             target_id: str | None = existing_active["id"] if existing_active else None
@@ -366,7 +395,7 @@ class MemoryStore(MemoryStoreInterface):
                         gate_rule = "TARGET_ALIGN"
 
             if applied_action == "QUARANTINE":
-                mem_id = self._new_id("mem")
+                mem_id = self._next_id(conn, "memories", "mem")
                 conn.execute(
                     """
                     INSERT INTO memories (
@@ -378,7 +407,7 @@ class MemoryStore(MemoryStoreInterface):
                 )
                 stored_memory_id = mem_id
             elif applied_action == "ADD":
-                mem_id = self._new_id("mem")
+                mem_id = self._next_id(conn, "memories", "mem")
                 conn.execute(
                     """
                     INSERT INTO memories (
@@ -390,7 +419,7 @@ class MemoryStore(MemoryStoreInterface):
                 )
                 stored_memory_id = mem_id
             elif applied_action == "UPDATE" and existing_active is not None:
-                mem_id = self._new_id("mem")
+                mem_id = self._next_id(conn, "memories", "mem")
                 next_version = int(existing_active["version"]) + 1
                 conn.execute(
                     "UPDATE memories SET status = 'SUPERSEDED', superseded_by = ? WHERE id = ?",
@@ -472,9 +501,9 @@ class MemoryStore(MemoryStoreInterface):
         self, lesson: ProceduralLesson, *, session_id: str, event_id: str | None = None
     ) -> str:
         """Persist a reflection lesson strictly as CANDIDATE regardless of incoming status field."""
-        lesson_id = self._new_id("les")
         topic = canonicalize_segment(lesson.topic, "general")
         with self._tx(write=True) as conn:
+            lesson_id = self._next_id(conn, "procedural_lessons", "les")
             conn.execute(
                 """
                 INSERT INTO procedural_lessons (
@@ -504,22 +533,23 @@ class MemoryStore(MemoryStoreInterface):
         applied_action = "PROMOTE" if status == "ACTIVE" else "REJECT"
         with self._tx(write=True) as conn:
             for lid in lesson_ids:
-                conn.execute(
+                cur = conn.execute(
                     "UPDATE procedural_lessons SET status = ? WHERE id = ? AND status = 'CANDIDATE'",
                     (status, lid),
                 )
-                self._log_audit(
-                    conn,
-                    event_id=lid,
-                    raw_input="",
-                    claimed_provenance="TRUSTED_SYSTEM",
-                    resolved_provenance="TRUSTED_SYSTEM",
-                    llm_action=applied_action,
-                    applied_action=applied_action,
-                    gate_rule="PROCEDURAL_GATE",
-                    target_memory_id=lid,
-                    reason=reason,
-                )
+                if cur.rowcount > 0:
+                    self._log_audit(
+                        conn,
+                        event_id=lid,
+                        raw_input="",
+                        claimed_provenance="TRUSTED_SYSTEM",
+                        resolved_provenance="TRUSTED_SYSTEM",
+                        llm_action=applied_action,
+                        applied_action=applied_action,
+                        gate_rule="PROCEDURAL_GATE",
+                        target_memory_id=lid,
+                        reason=reason,
+                    )
 
     def record_lesson_outcome(self, lesson_id: str, *, passed: bool) -> None:
         """Track runtime success/failure counts on ACTIVE lessons."""

@@ -20,13 +20,18 @@ load_dotenv()
 
 T = TypeVar("T", bound=BaseModel)
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _FENCE_RE = re.compile(r"```(?:python|json|sql)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _PY_START_RE = re.compile(r"^(?:import\s+|from\s+|def\s+|class\s+|@)", re.MULTILINE)
 
 
 class LLMParseError(RuntimeError):
-    """Raised when an LLM fails structured JSON or code validation after repair."""
+    """Raised when an LLM fails structured JSON validation after repair."""
+
+
+class ReplayCacheMissError(RuntimeError):
+    """Raised in replay mode when a required prompt hash is absent from the replay cache."""
 
 
 def _as_bool(value: str | None, default: bool) -> bool:
@@ -91,8 +96,8 @@ def validate_code(code: str, *, task_type: TaskType = "python", func_name: str |
         except json.JSONDecodeError as exc:
             return f"Invalid JSON: {exc}"
     if task_type == "sql":
-        if not code.strip().lower().startswith(("select", "with")):
-            return "SQL output must start with SELECT or WITH"
+        if not code.strip().lower().startswith(("select", "with", "insert", "update", "delete")):
+            return "SQL output must start with SELECT, WITH, INSERT, UPDATE, or DELETE"
         return None
     try:
         tree = ast.parse(code)
@@ -129,7 +134,8 @@ class LLMClient:
         self.num_ctx = int(os.getenv("LLM_NUM_CTX", "4096"))
         self.num_predict = int(os.getenv("LLM_NUM_PREDICT", "768"))
         self.timeout_s = int(os.getenv("LLM_TIMEOUT_S", "180"))
-        self.replay_cache_path = Path(os.getenv("REPLAY_CACHE_PATH", "data/replay_cache.json"))
+        raw_cache_path = Path(os.getenv("REPLAY_CACHE_PATH", str(_REPO_ROOT / "data" / "replay_cache.json")))
+        self.replay_cache_path = raw_cache_path if raw_cache_path.is_absolute() else (_REPO_ROOT / raw_cache_path)
         self.mode = mode
         self.mock_fn = mock_fn
         self._cache: dict[str, str] = {}
@@ -155,9 +161,14 @@ class LLMClient:
         try:
             client = ollama.Client(host=target_host, timeout=5)
             resp = client.list()
+            items = resp.get("models", []) if isinstance(resp, dict) else (getattr(resp, "models", None) or [])
             models: list[str] = []
-            for item in getattr(resp, "models", []) or resp.get("models", []):
-                name = getattr(item, "model", None) or item.get("name") or item.get("model", "")
+            for item in items:
+                name = (
+                    item.get("name") or item.get("model", "")
+                    if isinstance(item, dict)
+                    else (getattr(item, "model", None) or getattr(item, "name", "") or "")
+                )
                 if not name or is_cloud_model(name) or "embed" in name.lower():
                     continue
                 models.append(name)
@@ -181,7 +192,7 @@ class LLMClient:
         if self.mode == "replay":
             if key in self._cache:
                 return self._cache[key]
-            raise LLMParseError(f"Replay cache miss for model '{self.model}' ({tag})")
+            raise ReplayCacheMissError(f"Replay cache miss for model '{self.model}' ({tag})")
 
         if is_cloud_model(self.model):
             raise ValueError(f"Cloud model '{self.model}' is blocked in local-only mode.")

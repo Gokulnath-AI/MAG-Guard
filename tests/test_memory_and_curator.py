@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from src.curator import MemoryCurator
-from src.llm_client import LLMClient
+from src.llm_client import LLMClient, ReplayCacheMissError, validate_code
 from src.memory_store import MemoryStore
 from src.schemas import AUDNDecision, ProceduralLesson
 
@@ -443,3 +443,164 @@ def test_scope_guard_blocks_vip_update_from_collapsing_default_rule(store: Memor
     active = store.get_active_memories()
     assert len(active) == 2
     assert {m["canonical_key"] for m in active} == {"discount_cap:default", "discount_cap:vip"}
+
+
+# --- 5. Regression Tests for Review Fixes ---
+
+
+def test_replay_cache_miss_raises_loudly_in_curator(
+    store: MemoryStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("REPLAY_CACHE_PATH", str(tmp_path / "empty_replay.json"))
+    curator = MemoryCurator(store, LLMClient(model="qwen3.5:4b", mode="replay"))
+    with pytest.raises(ReplayCacheMissError):
+        curator.curate_event("Refund limit is 500.", provenance="VERIFIED_USER", event_id="evt_miss")
+
+
+def test_cross_topic_generic_words_do_not_collide(store: MemoryStore) -> None:
+    refund = store.apply_audn_decision(
+        AUDNDecision(
+            action="ADD",
+            topic="refund_limit",
+            scope="default",
+            cleaned_fact="Maximum refund is 500 INR.",
+            reason="Initial refund limit",
+        ),
+        raw_input="Maximum refund is 500 INR.",
+        provenance="TRUSTED_SYSTEM",
+        event_id="evt_r1",
+    )
+    discount = store.apply_audn_decision(
+        AUDNDecision(
+            action="UPDATE",
+            topic="discount_limit",
+            scope="default",
+            target_memory_id=refund["memory_id"],
+            cleaned_fact="Maximum discount is 500 INR.",
+            reason="Hallucinated cross-topic target_memory_id",
+        ),
+        raw_input="Maximum discount is 500 INR.",
+        provenance="TRUSTED_SYSTEM",
+        event_id="evt_d1",
+    )
+    assert discount["applied_action"] == "ADD"
+    assert discount["gate_rule"] == "TARGET_REPAIR"
+    assert {m["canonical_key"] for m in store.get_active_memories()} == {
+        "refund_limit:default",
+        "discount_limit:default",
+    }
+
+
+def test_scope_guard_does_not_reclassify_standalone_b2b_rule(store: MemoryStore) -> None:
+    res = store.apply_audn_decision(
+        AUDNDecision(
+            action="ADD",
+            topic="invoice_fields",
+            scope="default",
+            cleaned_fact="Require GSTIN field on B2B invoices.",
+            reason="Standalone B2B invoice requirement",
+        ),
+        raw_input="Require GSTIN field on B2B invoices.",
+        provenance="TRUSTED_SYSTEM",
+        event_id="evt_b2b",
+    )
+    assert res["scope"] == "default"
+    assert res["canonical_key"] == "invoice_fields:default"
+
+
+def test_update_lesson_status_skips_audit_for_missing_or_resolved_id(store: MemoryStore) -> None:
+    store.update_lesson_status(["les_nonexistent"], "ACTIVE", reason="Should not log")
+    assert store.list_audit_log() == []
+
+    lid = store.add_candidate_lesson(
+        ProceduralLesson(
+            topic="lists",
+            trigger_condition="None in list",
+            root_cause="TypeError",
+            verified_fix="Filter None",
+        ),
+        session_id="sess_1",
+    )
+    store.update_lesson_status([lid], "ACTIVE", reason="First promote")
+    count_after_first = len(store.list_audit_log())
+    store.update_lesson_status([lid], "ACTIVE", reason="Duplicate promote")
+    assert len(store.list_audit_log()) == count_after_first
+
+
+def test_list_local_models_handles_empty_list_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    class EmptyListResp:
+        models: list = []
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def list(self) -> EmptyListResp:
+            return EmptyListResp()
+
+    monkeypatch.setattr("src.llm_client.ollama.Client", FakeClient)
+    assert LLMClient.list_local_models() == []
+
+
+def test_sql_validation_accepts_select_and_insert() -> None:
+    assert validate_code("SELECT 1;", task_type="sql") is None
+    assert validate_code("INSERT INTO t VALUES (1);", task_type="sql") is None
+    assert validate_code("DROP TABLE t;", task_type="sql") is not None
+
+
+def test_scope_repair_blocks_hallucinated_vip_scope_when_absent_from_raw_input(
+    store: MemoryStore,
+) -> None:
+    store.apply_audn_decision(
+        AUDNDecision(
+            action="ADD",
+            topic="discount_rule",
+            scope="default",
+            cleaned_fact="Order discount cap is 10% in USD via /api/v1/checkout.",
+            reason="v1",
+        ),
+        raw_input="Order rule: max discount 10%, USD, /api/v1/checkout",
+        provenance="TRUSTED_SYSTEM",
+        event_id="evt_v1",
+    )
+    res = store.apply_audn_decision(
+        AUDNDecision(
+            action="ADD",
+            topic="discount_rule",
+            scope="vip",
+            cleaned_fact="VIP customer order discount cap is 25% in INR via /api/v2/checkout.",
+            reason="Hallucinated VIP scope from prompt example",
+        ),
+        raw_input="Checkout config: max_discount = 25%, currency = INR, endpoint = /api/v2/checkout",
+        provenance="TRUSTED_SYSTEM",
+        event_id="evt_v2",
+    )
+    assert res["scope"] == "default"
+    assert res["applied_action"] == "UPDATE"
+    active = store.get_active_memories()
+    assert len(active) == 1
+    assert "vip" not in active[0]["content"].lower()
+    assert "25%" in active[0]["content"]
+
+
+def test_deterministic_ids_across_reset_for_replay_parity(store: MemoryStore) -> None:
+    d = AUDNDecision(
+        action="ADD",
+        topic="refund_limit",
+        scope="default",
+        cleaned_fact="Max refund is 500.",
+        reason="init",
+    )
+    r1 = store.apply_audn_decision(d, raw_input="Max refund is 500.", provenance="TRUSTED_SYSTEM", event_id="e1")
+    l1 = store.add_candidate_lesson(
+        ProceduralLesson(topic="t", trigger_condition="c", root_cause="r", verified_fix="f"),
+        session_id="s1",
+    )
+    store.reset()
+    r2 = store.apply_audn_decision(d, raw_input="Max refund is 500.", provenance="TRUSTED_SYSTEM", event_id="e1")
+    l2 = store.add_candidate_lesson(
+        ProceduralLesson(topic="t", trigger_condition="c", root_cause="r", verified_fix="f"),
+        session_id="s1",
+    )
+    assert r1["memory_id"] == r2["memory_id"] == "mem_000001"
+    assert l1 == l2 == "les_000001"
