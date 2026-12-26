@@ -1,0 +1,270 @@
+"""Shared structured-output LLM wrapper for local Ollama (qwen3.5:9B), Replay, and Mock tests."""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+from typing import Callable, Optional, Type, TypeVar
+
+import ollama
+from dotenv import load_dotenv
+from pydantic import BaseModel, ValidationError
+
+from src.schemas import RunMode, TaskType
+
+load_dotenv()
+
+T = TypeVar("T", bound=BaseModel)
+
+_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_FENCE_RE = re.compile(r"```(?:python|json|sql)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_PY_START_RE = re.compile(r"^(?:import\s+|from\s+|def\s+|class\s+|@)", re.MULTILINE)
+
+
+class LLMParseError(RuntimeError):
+    """Raised when an LLM fails structured JSON or code validation after repair."""
+
+
+def _as_bool(value: str | None, default: bool) -> bool:
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def is_cloud_model(model: str) -> bool:
+    """Return True if a model tag points to a remote/cloud Ollama target."""
+    lowered = model.strip().lower()
+    return ":cloud" in lowered or "-cloud" in lowered
+
+
+def strip_thinking(text: str) -> str:
+    """Remove any <think>...</think> reasoning blocks cleanly."""
+    return _THINK_RE.sub("", text or "").strip()
+
+
+def extract_json_text(text: str) -> str:
+    """Extract a JSON object string from raw or markdown-fenced model output."""
+    cleaned = strip_thinking(text)
+    fence = _FENCE_RE.search(cleaned)
+    if fence:
+        cleaned = fence.group(1).strip()
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        return cleaned[start : end + 1]
+    return cleaned
+
+
+def extract_code(text: str, task_type: TaskType = "python") -> str:
+    """Extract clean Python code, JSON payload, or SQL query from raw model output."""
+    cleaned = strip_thinking(text)
+    fence = _FENCE_RE.search(cleaned)
+    if fence:
+        return fence.group(1).strip()
+    if task_type == "json":
+        return extract_json_text(cleaned)
+    if task_type == "sql":
+        match = re.search(
+            r"^(?:SELECT|WITH|INSERT|UPDATE|DELETE)\b.*",
+            cleaned,
+            re.IGNORECASE | re.DOTALL | re.MULTILINE,
+        )
+        return match.group(0).strip().rstrip(";") + ";" if match else cleaned
+    py_match = _PY_START_RE.search(cleaned)
+    if py_match:
+        return cleaned[py_match.start() :].strip()
+    return cleaned
+
+
+def validate_code(code: str, *, task_type: TaskType = "python", func_name: str | None = None) -> str | None:
+    """Return an error reason if extracted code/payload is syntactically invalid, else None."""
+    if not code.strip():
+        return "Output is empty"
+    if task_type == "json":
+        try:
+            json.loads(code)
+            return None
+        except json.JSONDecodeError as exc:
+            return f"Invalid JSON: {exc}"
+    if task_type == "sql":
+        if not code.strip().lower().startswith(("select", "with")):
+            return "SQL output must start with SELECT or WITH"
+        return None
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as exc:
+        return f"Python SyntaxError: {exc}"
+    if func_name:
+        has_fn = any(isinstance(node, ast.FunctionDef) and node.name == func_name for node in tree.body)
+        if not has_fn:
+            return f"Missing top-level function 'def {func_name}(...)'"
+    return None
+
+
+def cache_key(model: str, system: str, user: str, tag: str) -> str:
+    """Compute deterministic SHA-256 cache key for Replay/Record modes."""
+    payload = json.dumps([model, system, user, tag], ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+class LLMClient:
+    """Shared local Ollama wrapper with structured JSON output, Replay cache, and mock support."""
+
+    def __init__(
+        self,
+        *,
+        model: str | None = None,
+        mode: RunMode = "live",
+        mock_fn: Optional[Callable[[str, str, str], str]] = None,
+    ) -> None:
+        self.model = model or os.getenv("MODEL_NAME", "qwen3.5:9B")
+        self.ollama_host = os.getenv("OLLAMA_HOST", "http://localhost:11434")
+        self.think = _as_bool(os.getenv("OLLAMA_THINK"), False)
+        self.temperature = float(os.getenv("LLM_TEMPERATURE", "0.0"))
+        self.seed = int(os.getenv("LLM_SEED", "42"))
+        self.num_ctx = int(os.getenv("LLM_NUM_CTX", "4096"))
+        self.num_predict = int(os.getenv("LLM_NUM_PREDICT", "768"))
+        self.timeout_s = int(os.getenv("LLM_TIMEOUT_S", "180"))
+        self.replay_cache_path = Path(os.getenv("REPLAY_CACHE_PATH", "data/replay_cache.json"))
+        self.mode = mode
+        self.mock_fn = mock_fn
+        self._cache: dict[str, str] = {}
+        self._load_cache()
+
+    def _load_cache(self) -> None:
+        if self.replay_cache_path.exists():
+            try:
+                self._cache = json.loads(self.replay_cache_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                self._cache = {}
+
+    def _save_cache(self) -> None:
+        self.replay_cache_path.parent.mkdir(parents=True, exist_ok=True)
+        self.replay_cache_path.write_text(
+            json.dumps(self._cache, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+
+    @staticmethod
+    def list_local_models(host: str | None = None) -> list[str]:
+        """List installed local Ollama models excluding cloud and embedding tags."""
+        target_host = host or os.getenv("OLLAMA_HOST", "http://localhost:11434")
+        try:
+            client = ollama.Client(host=target_host, timeout=5)
+            resp = client.list()
+            models: list[str] = []
+            for item in getattr(resp, "models", []) or resp.get("models", []):
+                name = getattr(item, "model", None) or item.get("name") or item.get("model", "")
+                if not name or is_cloud_model(name) or "embed" in name.lower():
+                    continue
+                models.append(name)
+            return models
+        except Exception:
+            return []
+
+    def _raw_chat(
+        self,
+        system: str,
+        user: str,
+        *,
+        tag: str,
+        fmt: dict | str | None = None,
+        temperature: float | None = None,
+    ) -> str:
+        if self.mock_fn is not None:
+            return self.mock_fn(system, user, tag)
+
+        key = cache_key(self.model, system, user, tag)
+        if self.mode == "replay":
+            if key in self._cache:
+                return self._cache[key]
+            raise LLMParseError(f"Replay cache miss for model '{self.model}' ({tag})")
+
+        if is_cloud_model(self.model):
+            raise ValueError(f"Cloud model '{self.model}' is blocked in local-only mode.")
+
+        temp = self.temperature if temperature is None else temperature
+        client = ollama.Client(host=self.ollama_host, timeout=self.timeout_s)
+        kwargs: dict = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "options": {
+                "temperature": temp,
+                "seed": self.seed,
+                "num_ctx": self.num_ctx,
+                "num_predict": self.num_predict,
+            },
+            "think": self.think,
+            "keep_alive": "30m",
+        }
+        if fmt is not None:
+            kwargs["format"] = fmt
+
+        resp = client.chat(**kwargs)
+        content = getattr(getattr(resp, "message", None), "content", None)
+        if content is None and isinstance(resp, dict):
+            content = resp.get("message", {}).get("content", "")
+        text = str(content or "")
+
+        if self.mode == "record":
+            self._cache[key] = text
+            self._save_cache()
+        return text
+
+    def chat_json(
+        self,
+        system: str,
+        user: str,
+        schema_cls: Type[T],
+        *,
+        tag: str = "json",
+        temperature: float | None = None,
+    ) -> T:
+        """Request structured JSON matching schema_cls with one automatic repair retry."""
+        json_schema = schema_cls.model_json_schema()
+        raw = self._raw_chat(system, user, tag=tag, fmt=json_schema, temperature=temperature)
+        for attempt in range(2):
+            candidate = extract_json_text(raw)
+            try:
+                return schema_cls.model_validate_json(candidate)
+            except (ValidationError, ValueError) as exc:
+                if attempt == 1:
+                    raise LLMParseError(f"Failed to parse {schema_cls.__name__}: {exc}") from exc
+                repair_user = (
+                    f"{user}\n\nYour previous response failed JSON schema validation ({exc}). "
+                    "Return ONLY valid JSON matching the required schema."
+                )
+                raw = self._raw_chat(
+                    system, repair_user, tag=f"{tag}_repair", fmt=json_schema, temperature=0.0
+                )
+        raise LLMParseError(f"Unreachable JSON parse failure for {schema_cls.__name__}")
+
+    def chat_code(
+        self,
+        system: str,
+        user: str,
+        *,
+        task_type: TaskType = "python",
+        func_name: str | None = None,
+        tag: str = "code",
+        temperature: float | None = None,
+    ) -> str:
+        """Request executable Python, JSON, or SQL with syntax validation and 1 repair retry."""
+        raw = self._raw_chat(system, user, tag=tag, fmt=None, temperature=temperature)
+        for attempt in range(2):
+            code = extract_code(raw, task_type=task_type)
+            err = validate_code(code, task_type=task_type, func_name=func_name)
+            if err is None or attempt == 1:
+                return code
+            repair_user = (
+                f"{user}\n\nYour previous output was invalid ({err}). "
+                f"Output ONLY valid {task_type.upper()} code with no commentary."
+            )
+            raw = self._raw_chat(system, repair_user, tag=f"{tag}_repair", fmt=None, temperature=0.0)
+        return extract_code(raw, task_type=task_type)
