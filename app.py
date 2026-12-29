@@ -38,7 +38,7 @@ _DEMO_PRESETS: dict[str, dict[str, Any]] = {
         "steps": [
             {
                 "event_id": "demo_t1_v1",
-                "user_input": "Policy: default enterprise order GST tax rate is 12%.",
+                "user_input": "Policy: default order GST tax rate is 12%.",
                 "provenance": "TRUSTED_SYSTEM",
                 "task_prompt": None,
                 "task_type": "python",
@@ -46,7 +46,7 @@ _DEMO_PRESETS: dict[str, dict[str, Any]] = {
             },
             {
                 "event_id": "demo_t1_v2",
-                "user_input": "Compliance update: default enterprise order GST tax rate is now 18%, superseding 12%.",
+                "user_input": "Compliance update: default order GST tax rate is now 18%, superseding 12%.",
                 "provenance": "TRUSTED_SYSTEM",
                 "task_prompt": (
                     "Write calc_invoice_tax(subtotal) returning subtotal multiplied by the "
@@ -143,40 +143,32 @@ _DEMO_PRESETS: dict[str, dict[str, Any]] = {
     "Demo 4: Learning From Failure (Cross-Session Reflection)": {
         "steps": [
             {
-                "event_id": "demo_l1_sess_a",
+                "event_id": "demo_l2_sess_a",
                 "session_id": "demo_sess_a",
                 "user_input": "",
                 "provenance": "TRUSTED_SYSTEM",
-                "task_prompt": (
-                    "Write sum_invoice_items(items) returning the numeric sum of amounts in items "
-                    "(a Python list). Return 0.0 when empty."
-                ),
+                "task_prompt": "Write compute_net_amount(gross, discount) returning gross - discount as a monetary INR value.",
                 "task_type": "python",
                 "verifier_spec": {
-                    "func_name": "sum_invoice_items",
+                    "func_name": "compute_net_amount",
                     "tests": [
-                        {"args": [[100.0, 50.0]], "expected": 150.0},
-                        {"args": [[100.0, None, 25.0]], "expected": 125.0},
-                        {"args": [[None, None]], "expected": 0.0},
+                        {"args": [100.1, 0.2], "expected": 99.9},
+                        {"args": [50.0, 80.0], "expected": 0.0},
                     ],
                 },
             },
             {
-                "event_id": "demo_l1_sess_b",
+                "event_id": "demo_l2_sess_b",
                 "session_id": "demo_sess_b",
                 "user_input": "",
                 "provenance": "TRUSTED_SYSTEM",
-                "task_prompt": (
-                    "Write avg_invoice_items(items) returning the arithmetic mean of amounts in items. "
-                    "Return 0.0 when no numeric entries exist."
-                ),
+                "task_prompt": "Write compute_balance_due(total_billed, credits_applied) returning total_billed - credits_applied.",
                 "task_type": "python",
                 "verifier_spec": {
-                    "func_name": "avg_invoice_items",
+                    "func_name": "compute_balance_due",
                     "tests": [
-                        {"args": [[100.0, 200.0]], "expected": 150.0},
-                        {"args": [[100.0, None, 200.0]], "expected": 150.0},
-                        {"args": [[None]], "expected": 0.0},
+                        {"args": [300.3, 100.1], "expected": 200.2},
+                        {"args": [40.0, 120.0], "expected": 0.0},
                     ],
                 },
             },
@@ -229,6 +221,10 @@ def _render_run_panel(
 
     if result.get("gate_fired"):
         st.markdown(f"**Gate / Policy Action:** `{result['gate_fired']}`")
+    if result.get("step_gates"):
+        with st.expander("Step-by-Step Trace Across Demo Sequence", expanded=True):
+            for sline in result["step_gates"]:
+                st.markdown(f"- {sline}")
 
     if res.final_output:
         st.markdown("**Generated Output:**")
@@ -238,16 +234,21 @@ def _render_run_panel(
         st.markdown("**Verifier Trace:**")
         st.warning(res.attempts[-1].error_summary)
 
-    with st.expander("Rules / Memories Injected Into Prompt", expanded=True):
+    with st.expander("Rules & Procedural Lessons Injected Into Prompt", expanded=True):
         used = result.get("used_rules", [])
+        used_lessons = result.get("used_lessons", [])
         if used:
+            st.caption("Injected Active Memories:")
             st.dataframe(pd.DataFrame(used), width="stretch", hide_index=True)
-        else:
+        if used_lessons:
+            st.caption("Injected Procedural Lessons:")
+            st.dataframe(pd.DataFrame(used_lessons), width="stretch", hide_index=True)
+        if not used and not used_lessons:
             st.caption("(none)")
 
     col_before, col_after = st.columns(2)
     with col_before:
-        with st.expander("Memory Table BEFORE", expanded=False):
+        with st.expander("Memory Table BEFORE", expanded=True):
             df_b = pd.DataFrame(result.get("memories_before", []))
             if not df_b.empty:
                 st.dataframe(_style_status(df_b), width="stretch", hide_index=True)
@@ -364,12 +365,14 @@ def _execute_step_both(
     if has_task and not has_verifier:
         t0 = time.perf_counter()
         if user_input.strip():
-            MemoryCurator(store, llm_mag).curate_event(
-                event_id=evt_id,
-                raw_input=user_input,
+            curate_out = MemoryCurator(store, llm_mag).curate_event(
+                user_input,
                 provenance=provenance,
+                event_id=evt_id,
                 claimed_provenance=claimed,
             )
+            if curate_out.get("llm_error"):
+                raise RuntimeError(curate_out["llm_error"])
         executor = TaskExecutor(store, llm_mag)
         mems, lessons = executor.retrieve_context(str(task_prompt))
         if is_free_text:
@@ -391,6 +394,7 @@ def _execute_step_both(
                 retrieved_lesson_ids=[str(l["id"]) for l in lessons if "id" in l],
             )
             mag_used = mems
+            mag_used_lessons = lessons
         else:
             ex_out = executor.execute(str(task_prompt), task_type=task_type, verifier_spec={})
             mag_res = RunResult(
@@ -405,7 +409,9 @@ def _execute_step_both(
                 retrieved_lesson_ids=ex_out.retrieved_lesson_ids,
             )
             mag_used = ex_out.retrieved_memories
+            mag_used_lessons = ex_out.retrieved_lessons
     else:
+        mag_before_audit_count = len(store.list_audit_log(limit=1000))
         mag_res = run_mag_guard(
             store=store,
             llm=llm_mag,
@@ -421,12 +427,24 @@ def _execute_step_both(
         mag_used = [
             m for m in store.list_all_memories() if m["id"] in set(mag_res.retrieved_memory_ids)
         ]
+        mag_used_lessons = [
+            l for l in store.list_all_lessons() if l["id"] in set(mag_res.retrieved_lesson_ids)
+        ]
+
+    if not (has_task and not has_verifier):
+        audit_all = store.list_audit_log(limit=1000)
+        new_audits = list(reversed(audit_all[: max(0, len(audit_all) - mag_before_audit_count)]))
+        for c in llm_mag.call_history:
+            err = str(c.get("error") or "")
+            if err and any(tok in err for tok in ("Connection", "Timeout", "ConnectError", "refused")):
+                raise RuntimeError(f"Ollama request failed: {err}")
+    else:
+        new_audits = list(reversed(store.list_audit_log(limit=5))) if user_input.strip() else []
 
     mag_after = store.list_all_memories()
-    audit_rows = store.list_audit_log(limit=10)
     gate_label = (
-        f"{audit_rows[0]['applied_action']} ({audit_rows[0]['gate_rule']})"
-        if audit_rows
+        " -> ".join(f"{a['applied_action']} ({a['gate_rule']})" for a in new_audits)
+        if new_audits
         else "NO_AUDIT_MUTATION"
     )
 
@@ -437,6 +455,7 @@ def _execute_step_both(
             "has_verifier": has_verifier,
             "gate_fired": base_gate,
             "used_rules": base_used,
+            "used_lessons": [],
             "memories_before": base_before,
             "memories_after": base_after,
             "call_history": llm_base.call_history,
@@ -447,6 +466,7 @@ def _execute_step_both(
             "has_verifier": has_verifier,
             "gate_fired": gate_label,
             "used_rules": mag_used,
+            "used_lessons": mag_used_lessons,
             "memories_before": mag_before,
             "memories_after": mag_after,
             "call_history": llm_mag.call_history,
@@ -463,12 +483,11 @@ def main() -> None:
 
     with st.sidebar:
         st.header("Runtime Controls")
-        live_lock = st.checkbox("Faculty Live-Only Lock (Disable Replay)", value=True)
-        if live_lock:
-            mode: RunMode = "live"
-            st.info("Mode locked to **LIVE** (`qwen3.5:9B` via Ollama).")
-        else:
-            mode = st.selectbox("Execution Mode", options=["live", "replay", "record"], index=0)
+        mode: RunMode = "live"
+        st.info(
+            "Execution Mode: **LIVE ONLY** (`qwen3.5:9B` via Ollama)\n\n"
+            "Replay & Record modes are disabled for live evaluation."
+        )
 
         baseline_choice = st.selectbox(
             "Left-Column Comparison Agent",
@@ -566,7 +585,11 @@ def main() -> None:
                     NaiveAppendBaseline(dummy, db_path=naive_db).reset()
                     LabelledHistoryBaseline(dummy, db_path=labelled_db).reset()
                     left_out = right_out = None
-                    for step in steps:
+                    left_calls: list[dict[str, Any]] = []
+                    right_calls: list[dict[str, Any]] = []
+                    left_step_gates: list[str] = []
+                    right_step_gates: list[str] = []
+                    for idx, step in enumerate(steps, start=1):
                         left_out, right_out = _execute_step_both(
                             store=store,
                             naive_db=naive_db,
@@ -575,6 +598,23 @@ def main() -> None:
                             mode=mode,
                             step=step,
                         )
+                        left_calls.extend(left_out.get("call_history", []))
+                        right_calls.extend(right_out.get("call_history", []))
+                        l_res = left_out["run_result"]
+                        r_res = right_out["run_result"]
+                        left_step_gates.append(
+                            f"Step {idx} (`{step.get('event_id')}`): `{left_out['gate_fired']}`"
+                            + (f" | pass={l_res.passed} attempts={l_res.attempts_used}" if left_out["has_task"] else "")
+                        )
+                        right_step_gates.append(
+                            f"Step {idx} (`{step.get('event_id')}`): `{right_out['gate_fired']}`"
+                            + (f" | pass={r_res.passed} attempts={r_res.attempts_used}" if right_out["has_task"] else "")
+                        )
+                    if left_out is not None and right_out is not None:
+                        left_out["call_history"] = left_calls
+                        left_out["step_gates"] = left_step_gates
+                        right_out["call_history"] = right_calls
+                        right_out["step_gates"] = right_step_gates
                     st.session_state["last_left"] = left_out
                     st.session_state["last_right"] = right_out
                 except Exception as exc:
