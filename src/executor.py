@@ -148,11 +148,13 @@ class TaskExecutor:
             previous_error=previous_error,
         )
         func_name = (verifier_spec or {}).get("func_name") if task_type == "python" else None
+        read_only = bool((verifier_spec or {}).get("read_only", True)) if task_type == "sql" else False
         output = self.llm.chat_code(
             EXECUTOR_SYSTEM,
             user_prompt,
             task_type=task_type,
             func_name=func_name,
+            read_only=read_only,
             tag="executor",
         )
         return ExecutionOutput(

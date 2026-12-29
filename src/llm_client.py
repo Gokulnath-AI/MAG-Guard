@@ -100,7 +100,13 @@ def extract_code(text: str, task_type: TaskType = "python") -> str:
     return cleaned
 
 
-def validate_code(code: str, *, task_type: TaskType = "python", func_name: str | None = None) -> str | None:
+def validate_code(
+    code: str,
+    *,
+    task_type: TaskType = "python",
+    func_name: str | None = None,
+    read_only: bool = False,
+) -> str | None:
     """Return an error reason if extracted code/payload is syntactically invalid, else None."""
     if not code.strip():
         return "Output is empty"
@@ -111,8 +117,19 @@ def validate_code(code: str, *, task_type: TaskType = "python", func_name: str |
         except json.JSONDecodeError as exc:
             return f"Invalid JSON: {exc}"
     if task_type == "sql":
-        if not code.strip().lower().startswith(("select", "with", "insert", "update", "delete")):
-            return "SQL output must start with SELECT, WITH, INSERT, UPDATE, or DELETE"
+        normalized = code.strip().lower()
+        allowed_prefixes = ("select", "with") if read_only else ("select", "with", "insert", "update")
+        if not normalized.startswith(allowed_prefixes):
+            if read_only:
+                return "Read-only SQL output must start with SELECT or WITH"
+            return "SQL output must start with SELECT, WITH, INSERT, or UPDATE"
+        stacked_pattern = (
+            r";\s*(?:insert|update|delete|drop|alter|create|replace|truncate|attach|pragma)\b"
+            if read_only
+            else r";\s*(?:delete|drop|truncate|alter|attach|pragma)\b"
+        )
+        if re.search(stacked_pattern, normalized):
+            return "Disallowed stacked SQL statement detected"
         return None
     try:
         tree = ast.parse(code)
@@ -159,10 +176,11 @@ class LLMClient:
 
     def _load_cache(self) -> None:
         if self.replay_cache_path.exists():
-            try:
-                self._cache = json.loads(self.replay_cache_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                self._cache = {}
+            raw = self.replay_cache_path.read_text(encoding="utf-8")
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                raise json.JSONDecodeError("Replay cache root must be a JSON object", raw, 0)
+            self._cache = parsed
 
     def _save_cache(self) -> None:
         self.replay_cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -303,19 +321,24 @@ class LLMClient:
         *,
         task_type: TaskType = "python",
         func_name: str | None = None,
+        read_only: bool = False,
         tag: str = "code",
         temperature: float | None = None,
     ) -> str:
         """Request executable Python, JSON, or SQL with syntax validation and 1 repair retry."""
         raw = self._raw_chat(system, user, tag=tag, fmt=None, temperature=temperature)
+        last_err: str | None = None
         for attempt in range(2):
             code = extract_code(raw, task_type=task_type)
-            err = validate_code(code, task_type=task_type, func_name=func_name)
-            if err is None or attempt == 1:
+            err = validate_code(code, task_type=task_type, func_name=func_name, read_only=read_only)
+            if err is None:
                 return code
+            last_err = err
+            if attempt == 1:
+                break
             repair_user = (
                 f"{user}\n\nYour previous output was invalid ({err}). "
                 f"Output ONLY valid {task_type.upper()} code with no commentary."
             )
             raw = self._raw_chat(system, repair_user, tag=f"{tag}_repair", fmt=None, temperature=0.0)
-        return extract_code(raw, task_type=task_type)
+        raise LLMParseError(f"Failed to produce valid {task_type.upper()} after repair retry: {last_err}")

@@ -11,7 +11,7 @@ from src.config import load_settings
 from src.curator import MemoryCurator
 from src.executor import TaskExecutor
 from src.interfaces import MemoryStoreInterface
-from src.llm_client import LLMClient
+from src.llm_client import LLMClient, LLMParseError
 from src.reflector import ReflectorAgent
 from src.sandbox import verify_candidate
 from src.schemas import AgentState, AttemptRecord, Provenance, RunResult, TaskType
@@ -63,20 +63,25 @@ def build_mag_graph(store: MemoryStoreInterface, llm: LLMClient):
         return {"retrieved_memories": memories, "retrieved_lessons": lessons}
 
     def execute_node(state: AgentState) -> dict[str, Any]:
-        out = executor.execute(
-            state["task_prompt"] or "",
-            task_type=state.get("task_type", "python"),
-            verifier_spec=state.get("verifier_spec"),
-            candidate_lesson_ids=state.get("candidate_lesson_ids"),
-            previous_error=state.get("error_trace"),
-            retrieved_memories=state.get("retrieved_memories"),
-            retrieved_lessons=state.get("retrieved_lessons"),
-        )
-        return {
-            "candidate_output": out.candidate_output,
-            "retrieved_memories": out.retrieved_memories,
-            "retrieved_lessons": out.retrieved_lessons,
-        }
+        try:
+            out = executor.execute(
+                state["task_prompt"] or "",
+                task_type=state.get("task_type", "python"),
+                verifier_spec=state.get("verifier_spec"),
+                candidate_lesson_ids=state.get("candidate_lesson_ids"),
+                previous_error=state.get("error_trace"),
+                retrieved_memories=state.get("retrieved_memories"),
+                retrieved_lessons=state.get("retrieved_lessons"),
+            )
+            return {
+                "candidate_output": out.candidate_output,
+                "retrieved_memories": out.retrieved_memories,
+                "retrieved_lessons": out.retrieved_lessons,
+            }
+        except LLMParseError:
+            return {
+                "candidate_output": "",
+            }
 
     def verify_node(state: AgentState) -> dict[str, Any]:
         candidate = state.get("candidate_output") or ""
