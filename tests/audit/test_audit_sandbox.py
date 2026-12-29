@@ -10,7 +10,7 @@ import threading
 import time
 from pathlib import Path
 
-from src.sandbox import verify_candidate
+from src.sandbox import _run_subprocess, verify_candidate
 
 
 def _pid_alive(pid: int) -> bool:
@@ -125,23 +125,19 @@ def test_weakness_empty_test_list_passes() -> None:
 
 def test_weakness_timeout_leaves_spawned_child_process_alive(tmp_path: Path) -> None:
     pid_file = tmp_path / "child.pid"
-    code = (
+    script = tmp_path / "spawn_hang.py"
+    script.write_text(
         "import subprocess, sys, time\n"
-        "def spawn_hang():\n"
-        "    p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8.0)'])\n"
-        f"    open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
-        "    while True:\n"
-        "        time.sleep(0.1)\n"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8.0)'])\n"
+        f"open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
+        "while True:\n"
+        "    time.sleep(0.1)\n",
+        encoding="utf-8",
     )
     t0 = time.perf_counter()
-    res = verify_candidate(
-        code,
-        task_type="python",
-        verifier_spec={"func_name": "spawn_hang", "tests": [((), 1)]},
-        timeout_s=0.6,
-    )
+    _rc, timed_out, _err = _run_subprocess([sys.executable, str(script)], cwd=tmp_path, timeout_s=0.6)
     elapsed = time.perf_counter() - t0
-    assert res.timed_out is True
+    assert timed_out is True
     assert pid_file.exists()
     child_pid = int(pid_file.read_text().strip())
     try:
@@ -151,6 +147,18 @@ def test_weakness_timeout_leaves_spawned_child_process_alive(tmp_path: Path) -> 
         )
     finally:
         _kill_pid(child_pid)
+
+
+def test_sandbox_blocks_subprocess_spawn() -> None:
+    code = (
+        "import subprocess, sys\n"
+        "def spawn():\n"
+        "    subprocess.Popen([sys.executable, '-c', 'pass'])\n"
+        "    return 1\n"
+    )
+    res = verify_candidate(code, task_type="python", verifier_spec={"func_name": "spawn", "tests": [((), 1)]})
+    assert res.passed is False
+    assert "PermissionError" in res.error_summary
 
 
 def test_failure_messages_never_leak_expected_values_across_modes() -> None:

@@ -21,7 +21,7 @@ from src.schemas import TaskType, VerificationResult
 _ADDR_RE = re.compile(r"0x[0-9A-Fa-f]+")
 
 _PYTHON_HARNESS = r"""
-import contextlib, io, json, math, runpy, sys, traceback
+import contextlib, io, json, math, os, runpy, sys, traceback
 
 _RESULT_TOKEN = sys.argv.pop(2)
 _RESULT_FILE = f"results_{_RESULT_TOKEN}.json"
@@ -46,30 +46,59 @@ def describe(exc):
 with open("calls.json", encoding="utf-8") as fh:
     func_name, calls = json.load(fh)
 
-results = []
-with contextlib.redirect_stdout(io.StringIO()):
-    try:
-        namespace = runpy.run_path("candidate.py")
-        func = namespace.get(func_name)
-        if not callable(func):
-            raise NameError(f"Code does not define callable '{func_name}'")
-        for call in calls:
-            args = call.get("args", [])
-            kwargs = call.get("kwargs", {})
-            try:
-                value = func(*args, **kwargs)
-                try:
-                    json.dumps(value)
-                    results.append({"value": value})
-                except (TypeError, ValueError):
-                    results.append({"error": f"returned non-JSON-serializable type {type(value).__name__}"})
-            except BaseException as exc:
-                results.append({"error": describe(exc)})
-    except BaseException as exc:
-        results = [{"error": "could not load code: " + describe(exc)}]
+_CANDIDATE_PATH = os.path.realpath("candidate.py")
+_ALLOWED_STDLIB = tuple(
+    os.path.realpath(p)
+    for p in {sys.prefix, sys.base_prefix, sys.exec_prefix, os.path.dirname(os.__file__)}
+    if p
+)
+_OUT_FH = open(_RESULT_FILE, "w", encoding="utf-8")
 
-with open(_RESULT_FILE, "w", encoding="utf-8") as fh:
-    json.dump({"token": _RESULT_TOKEN, "results": results}, fh)
+def _sandbox_audit(event, args):
+    if event.startswith(("socket.", "subprocess.")) or event in {"os.system", "os.startfile", "os.popen"}:
+        raise PermissionError(f"Sandbox blocked network/exec operation: {event}")
+    if event == "open" and args:
+        path = args[0]
+        if isinstance(path, int):
+            return
+        mode = str(args[1]) if len(args) > 1 and args[1] is not None else "r"
+        flags = args[2] if len(args) > 2 and isinstance(args[2], int) else 0
+        if any(m in mode for m in ("w", "a", "x", "+")) or (flags & (getattr(os, "O_WRONLY", 1) | getattr(os, "O_RDWR", 2) | getattr(os, "O_CREAT", 0))):
+            raise PermissionError("Sandbox blocked file write")
+        resolved = os.path.realpath(os.fsdecode(path))
+        if resolved == _CANDIDATE_PATH:
+            return
+        if any(resolved == base or resolved.startswith(base + os.sep) for base in _ALLOWED_STDLIB):
+            return
+        raise PermissionError("Sandbox blocked external file read")
+
+sys.addaudithook(_sandbox_audit)
+
+results = []
+try:
+    with contextlib.redirect_stdout(io.StringIO()):
+        try:
+            namespace = runpy.run_path("candidate.py")
+            func = namespace.get(func_name)
+            if not callable(func):
+                raise NameError(f"Code does not define callable '{func_name}'")
+            for call in calls:
+                args = call.get("args", [])
+                kwargs = call.get("kwargs", {})
+                try:
+                    value = func(*args, **kwargs)
+                    try:
+                        json.dumps(value)
+                        results.append({"value": value})
+                    except (TypeError, ValueError):
+                        results.append({"error": f"returned non-JSON-serializable type {type(value).__name__}"})
+                except BaseException as exc:
+                    results.append({"error": describe(exc)})
+        except BaseException as exc:
+            results = [{"error": "could not load code: " + describe(exc)}]
+    _OUT_FH.write(json.dumps({"token": _RESULT_TOKEN, "results": results}))
+finally:
+    _OUT_FH.close()
 """
 
 _SQL_HARNESS = r"""
