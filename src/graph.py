@@ -32,10 +32,15 @@ def _update_attempt_lessons(
     return updated
 
 
-def build_mag_graph(store: MemoryStoreInterface, llm: LLMClient):
+def build_mag_graph(
+    store: MemoryStoreInterface,
+    llm: LLMClient,
+    *,
+    enable_lessons: bool = True,
+):
     """Compile the deterministic LangGraph state machine sharing store and llm."""
     curator = MemoryCurator(store, llm)
-    executor = TaskExecutor(store, llm)
+    executor = TaskExecutor(store, llm, lesson_limit=5 if enable_lessons else 0)
     reflector = ReflectorAgent(store, llm)
 
     def curate_node(state: AgentState) -> dict[str, Any]:
@@ -114,6 +119,12 @@ def build_mag_graph(store: MemoryStoreInterface, llm: LLMClient):
         return "finalize_fail"
 
     def reflect_node(state: AgentState) -> dict[str, Any]:
+        if not enable_lessons:
+            return {
+                "candidate_lesson_ids": list(state.get("candidate_lesson_ids", [])),
+                "attempts": [dict(a) for a in state.get("attempts", [])],
+                "retry_count": int(state.get("retry_count", 0)) + 1,
+            }
         lesson_id = reflector.reflect(
             task_prompt=state["task_prompt"] or "",
             task_type=state.get("task_type", "python"),
@@ -207,13 +218,14 @@ def run_mag_guard(
     claimed_provenance: str | None = None,
     max_retries: int | None = None,
     sandbox_timeout_s: float | None = None,
+    enable_lessons: bool = True,
 ) -> RunResult:
     """Execute one MAG-Guard workflow run and return a typed RunResult for evaluation/UI."""
     settings = load_settings()
     attempts_budget = settings.max_execution_attempts if max_retries is None else max(1, max_retries)
     timeout_s = settings.sandbox_timeout_s if sandbox_timeout_s is None else sandbox_timeout_s
 
-    app = build_mag_graph(store, llm)
+    app = build_mag_graph(store, llm, enable_lessons=enable_lessons)
     initial_state: AgentState = {
         "session_id": session_id,
         "event_id": event_id,

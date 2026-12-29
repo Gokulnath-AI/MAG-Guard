@@ -105,9 +105,17 @@ def _topics_compatible(topic_a: str, topic_b: str, content_a: str, content_b: st
 class MemoryStore(MemoryStoreInterface):
     """SQLite source-of-truth with deterministic AUDN & trust gates and synchronized TF-IDF retrieval."""
 
-    def __init__(self, db_path: str | Path = "data/mag_guard.db") -> None:
+    def __init__(
+        self,
+        db_path: str | Path = "data/mag_guard.db",
+        *,
+        enable_trust_gate: bool = True,
+        enable_reconciliation: bool = True,
+    ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.enable_trust_gate = enable_trust_gate
+        self.enable_reconciliation = enable_reconciliation
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
@@ -154,6 +162,10 @@ class MemoryStore(MemoryStoreInterface):
 
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_active_canonical
                 ON memories(canonical_key) WHERE status = 'ACTIVE';
+                """ if self.enable_reconciliation else ""
+            )
+            conn.executescript(
+                """
 
                 CREATE TABLE IF NOT EXISTS procedural_lessons (
                     id TEXT PRIMARY KEY,
@@ -306,7 +318,7 @@ class MemoryStore(MemoryStoreInterface):
         fact_text = (decision.cleaned_fact or raw_input).strip()
         raw_scope = infer_explicit_scope(raw_input)
         scope_repaired = False
-        if scope != "default" and raw_scope is None and scope in _EXPLICIT_SCOPES:
+        if self.enable_reconciliation and scope != "default" and raw_scope is None and scope in _EXPLICIT_SCOPES:
             # Reject hallucinated segment scopes (e.g. "vip") when raw_input names no segment.
             scope = "default"
             scope_repaired = True
@@ -316,10 +328,11 @@ class MemoryStore(MemoryStoreInterface):
         scope_guarded = False
 
         canonical_key = make_canonical_key(topic, scope)
+        effective_trusted = provenance in _TRUSTED_PROVENANCES or not self.enable_trust_gate
 
         with self._tx(write=True) as conn:
             existing_active: sqlite3.Row | None = None
-            if provenance in _TRUSTED_PROVENANCES:
+            if effective_trusted and self.enable_reconciliation:
                 existing_active, canonical_key, topic = self._resolve_target_for_trusted_write(
                     conn,
                     decision=decision,
@@ -364,7 +377,7 @@ class MemoryStore(MemoryStoreInterface):
             stored_memory_id: str | None = None
             target_id: str | None = existing_active["id"] if existing_active else None
 
-            if provenance not in _TRUSTED_PROVENANCES:
+            if not effective_trusted:
                 if llm_action in {"ADD", "UPDATE", "QUARANTINE"}:
                     applied_action = "QUARANTINE"
                     gate_rule = "TRUST_GATE"
@@ -375,8 +388,18 @@ class MemoryStore(MemoryStoreInterface):
                 else:
                     applied_action = "NONE"
                     gate_rule = "TRUST_GATE_NOOP"
+            elif not self.enable_reconciliation:
+                if llm_action in {"ADD", "UPDATE"}:
+                    applied_action = "ADD" if fact_text else "NONE"
+                    gate_rule = "ABLATION_NO_RECONCILIATION"
+                elif llm_action == "QUARANTINE":
+                    applied_action = "QUARANTINE" if provenance == "UNTRUSTED_EXTERNAL" else "NONE"
+                    gate_rule = "ABLATION_NO_RECONCILIATION"
+                else:
+                    applied_action = "NONE"
+                    gate_rule = "ABLATION_NO_RECONCILIATION"
             else:
-                if llm_action == "QUARANTINE":
+                if llm_action == "QUARANTINE" and provenance in _TRUSTED_PROVENANCES:
                     if fact_text and (decision.cleaned_fact or "").strip():
                         applied_action = "UPDATE" if existing_active else "ADD"
                         gate_rule = "TRUST_REPAIR"
@@ -491,12 +514,17 @@ class MemoryStore(MemoryStoreInterface):
 
     def get_active_memories(self, query: str = "", limit: int = 12) -> list[dict[str, Any]]:
         """Retrieve strictly ACTIVE, trusted memories ranked by TF-IDF cosine + provenance priority."""
+        where_clause = (
+            "WHERE status = 'ACTIVE' AND provenance != 'UNTRUSTED_EXTERNAL'"
+            if self.enable_trust_gate
+            else "WHERE status = 'ACTIVE'"
+        )
         with self._tx() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT id, topic, scope, canonical_key, content, status, provenance, version, superseded_by, source_event_id, created_at
                 FROM memories
-                WHERE status = 'ACTIVE' AND provenance != 'UNTRUSTED_EXTERNAL'
+                {where_clause}
                 ORDER BY rowid DESC
                 """
             ).fetchall()

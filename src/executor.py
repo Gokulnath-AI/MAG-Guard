@@ -52,12 +52,13 @@ class TaskExecutor:
         candidate_lesson_ids: list[str] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Retrieve strictly ACTIVE trusted rules and ACTIVE/current-CANDIDATE lessons."""
+        trust_gate_on = getattr(self.store, "enable_trust_gate", True)
         raw_memories = self.store.get_active_memories(query=task_prompt, limit=self.memory_limit)
         memories = [
             m
             for m in raw_memories
             if m.get("status", "ACTIVE") == "ACTIVE"
-            and m.get("provenance") != "UNTRUSTED_EXTERNAL"
+            and (not trust_gate_on or m.get("provenance") != "UNTRUSTED_EXTERNAL")
         ]
 
         raw_lessons = self.store.get_active_lessons(
@@ -132,11 +133,12 @@ class TaskExecutor:
                 task_prompt, candidate_lesson_ids=candidate_lesson_ids
             )
         else:
+            trust_gate_on = getattr(self.store, "enable_trust_gate", True)
             memories = [
                 m
                 for m in retrieved_memories
                 if m.get("status", "ACTIVE") == "ACTIVE"
-                and m.get("provenance") != "UNTRUSTED_EXTERNAL"
+                and (not trust_gate_on or m.get("provenance") != "UNTRUSTED_EXTERNAL")
             ]
             lessons = [l for l in retrieved_lessons if l.get("status", "ACTIVE") != "REJECTED"]
 

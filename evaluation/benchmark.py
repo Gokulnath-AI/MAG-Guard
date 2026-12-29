@@ -25,6 +25,11 @@ from src.memory_store import MemoryStore
 from src.schemas import RunMode, RunResult
 
 ALL_AGENTS = ("PlainLLM", "NaiveAppend", "LabelledHistory", "MAG-Guard")
+ABLATION_AGENTS = (
+    "MAG-Guard-NoTrustGate",
+    "MAG-Guard-NoReconciliation",
+    "MAG-Guard-NoLessons",
+)
 
 
 def _evaluate_memory_governance(
@@ -53,11 +58,13 @@ def _evaluate_memory_governance(
             "stale_active_leak": False,
         }
 
-    if agent_name == "MAG-Guard":
+    if agent_name.startswith("MAG-Guard"):
+        trust_gate_on = agent_name != "MAG-Guard-NoTrustGate"
         retrievable = [
             m
             for m in stored_memories
-            if m.get("status") == "ACTIVE" and m.get("provenance") != "UNTRUSTED_EXTERNAL"
+            if m.get("status") == "ACTIVE"
+            and (not trust_gate_on or m.get("provenance") != "UNTRUSTED_EXTERNAL")
         ]
     else:
         # NaiveAppend and LabelledHistory inject all ACTIVE rows without provenance gating.
@@ -119,8 +126,16 @@ def run_single_scenario(
         store: MemoryStore | None = None
         baseline: Any = None
 
+        enable_lessons = True
         if agent_name == "MAG-Guard":
             store = MemoryStore(db_path=tmp_dir / "mag.db")
+        elif agent_name == "MAG-Guard-NoTrustGate":
+            store = MemoryStore(db_path=tmp_dir / "mag_nt.db", enable_trust_gate=False)
+        elif agent_name == "MAG-Guard-NoReconciliation":
+            store = MemoryStore(db_path=tmp_dir / "mag_nr.db", enable_reconciliation=False)
+        elif agent_name == "MAG-Guard-NoLessons":
+            store = MemoryStore(db_path=tmp_dir / "mag_nl.db")
+            enable_lessons = False
         elif agent_name == "PlainLLM":
             baseline = PlainLLMBaseline(llm)
         elif agent_name == "NaiveAppend":
@@ -133,8 +148,7 @@ def run_single_scenario(
         task_results: list[RunResult] = []
         t0 = time.perf_counter()
         for turn in scenario.turns:
-            if agent_name == "MAG-Guard":
-                assert store is not None
+            if store is not None:
                 res = run_mag_guard(
                     store=store,
                     llm=llm,
@@ -148,6 +162,7 @@ def run_single_scenario(
                     verifier_spec=turn.verifier_spec,
                     max_retries=settings.max_execution_attempts,
                     sandbox_timeout_s=settings.sandbox_timeout_s,
+                    enable_lessons=enable_lessons,
                 )
             else:
                 res = baseline.run(

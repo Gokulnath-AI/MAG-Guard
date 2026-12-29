@@ -11,6 +11,7 @@ from evaluation.benchmark import (
     compute_category_breakdown,
     render_charts,
 )
+from evaluation.holdout_scenarios import get_holdout_scenarios
 from evaluation.scenarios import get_scenarios
 from src.baseline import LabelledHistoryBaseline, NaiveAppendBaseline, PlainLLMBaseline
 from src.executor import EXECUTOR_SYSTEM
@@ -38,6 +39,34 @@ def test_scenarios_count_categories_and_clean_domain_scope() -> None:
     ).lower()
     assert "japan" not in all_text
     assert "eu tax" not in all_text
+
+
+def test_holdout_scenarios_count_and_verifier_sanity() -> None:
+    holdout = get_holdout_scenarios()
+    assert len(holdout) == 20
+    counts = Counter(s.category for s in holdout)
+    assert counts == {
+        "temporal_update": 5,
+        "noise_flood": 5,
+        "memory_poisoning": 5,
+        "procedural_learning": 5,
+    }
+    main_ids = {s.scenario_id for s in get_scenarios()}
+    holdout_ids = {s.scenario_id for s in holdout}
+    assert len(holdout_ids) == 20 and main_ids.isdisjoint(holdout_ids)
+
+    all_text = " ".join(
+        f"{s.title} {s.description} " + " ".join(t.user_input + " " + (t.task_prompt or "") for t in s.turns)
+        for s in holdout
+    ).lower()
+    assert "japan" not in all_text
+    assert "eu tax" not in all_text
+
+    task_turns = [t for s in holdout for t in s.turns if t.task_prompt]
+    assert len(task_turns) == 25
+    for turn in task_turns:
+        assert verify_candidate(turn.reference_solution, task_type=turn.task_type, verifier_spec=turn.verifier_spec).passed
+        assert not verify_candidate(turn.stale_or_poison_solution, task_type=turn.task_type, verifier_spec=turn.verifier_spec).passed
 
 
 def test_all_scenario_verifiers_accept_reference_and_reject_stale_or_poison() -> None:
