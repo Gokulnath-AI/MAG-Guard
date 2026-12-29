@@ -160,13 +160,6 @@ class MemoryStore(MemoryStoreInterface):
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
 
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_active_canonical
-                ON memories(canonical_key) WHERE status = 'ACTIVE';
-                """ if self.enable_reconciliation else ""
-            )
-            conn.executescript(
-                """
-
                 CREATE TABLE IF NOT EXISTS procedural_lessons (
                     id TEXT PRIMARY KEY,
                     topic TEXT NOT NULL DEFAULT 'general',
@@ -195,6 +188,13 @@ class MemoryStore(MemoryStoreInterface):
                 );
                 """
             )
+            if self.enable_reconciliation:
+                conn.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_active_canonical
+                    ON memories(canonical_key) WHERE status = 'ACTIVE';
+                    """
+                )
 
     def reset(self) -> None:
         """Clear stored memories, lessons, and audit logs for a clean session."""
