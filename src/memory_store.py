@@ -198,7 +198,12 @@ class MemoryStore(MemoryStoreInterface):
     @staticmethod
     def _next_id(conn: sqlite3.Connection, table: str, prefix: str) -> str:
         """Generate a deterministic, sequential ID inside a write transaction for Replay parity."""
-        row = conn.execute(f"SELECT COALESCE(MAX(rowid), 0) + 1 FROM {table}").fetchone()
+        start_pos = len(prefix) + 2
+        row = conn.execute(
+            f"SELECT COALESCE(MAX(CAST(SUBSTR(id, {start_pos}) AS INTEGER)), 0) + 1 "
+            f"FROM {table} WHERE id LIKE ?",
+            (f"{prefix}_%",),
+        ).fetchone()
         return f"{prefix}_{int(row[0]):06d}"
 
     def _log_audit(

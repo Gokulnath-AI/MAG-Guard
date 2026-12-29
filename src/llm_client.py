@@ -10,13 +10,16 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Any, Callable, Optional, Type, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Optional, Type, TypeVar
 
 import ollama
 from dotenv import load_dotenv
 from pydantic import BaseModel, ValidationError
 
 from src.schemas import RunMode, TaskType
+
+if TYPE_CHECKING:
+    from src.config import Settings
 
 load_dotenv()
 
@@ -157,16 +160,28 @@ class LLMClient:
         model: str | None = None,
         mode: RunMode = "live",
         mock_fn: Optional[Callable[[str, str, str], str]] = None,
+        settings: Optional["Settings"] = None,
     ) -> None:
-        self.model = model or os.getenv("MODEL_NAME", "qwen3.5:9B")
-        self.ollama_host = os.getenv("OLLAMA_HOST", "http://localhost:11434")
-        self.think = _as_bool(os.getenv("OLLAMA_THINK"), False)
-        self.temperature = float(os.getenv("LLM_TEMPERATURE", "0.0"))
-        self.seed = int(os.getenv("LLM_SEED", "42"))
-        self.num_ctx = int(os.getenv("LLM_NUM_CTX", "4096"))
-        self.num_predict = int(os.getenv("LLM_NUM_PREDICT", "768"))
-        self.timeout_s = int(os.getenv("LLM_TIMEOUT_S", "180"))
-        raw_cache_path = Path(os.getenv("REPLAY_CACHE_PATH", str(_REPO_ROOT / "data" / "replay_cache.json")))
+        if settings is not None:
+            self.model = model or settings.model_name
+            self.ollama_host = settings.ollama_host
+            self.think = settings.ollama_think
+            self.temperature = settings.llm_temperature
+            self.seed = settings.llm_seed
+            self.num_ctx = settings.llm_num_ctx
+            self.num_predict = settings.llm_num_predict
+            self.timeout_s = settings.llm_timeout_s
+            raw_cache_path = Path(settings.replay_cache_path)
+        else:
+            self.model = model or os.getenv("MODEL_NAME", "qwen3.5:9B")
+            self.ollama_host = os.getenv("OLLAMA_HOST", "http://localhost:11434")
+            self.think = _as_bool(os.getenv("OLLAMA_THINK"), False)
+            self.temperature = float(os.getenv("LLM_TEMPERATURE", "0.0"))
+            self.seed = int(os.getenv("LLM_SEED", "42"))
+            self.num_ctx = int(os.getenv("LLM_NUM_CTX", "4096"))
+            self.num_predict = int(os.getenv("LLM_NUM_PREDICT", "768"))
+            self.timeout_s = int(os.getenv("LLM_TIMEOUT_S", "180"))
+            raw_cache_path = Path(os.getenv("REPLAY_CACHE_PATH", str(_REPO_ROOT / "data" / "replay_cache.json")))
         self.replay_cache_path = raw_cache_path if raw_cache_path.is_absolute() else (_REPO_ROOT / raw_cache_path)
         self.mode = mode
         self.mock_fn = mock_fn

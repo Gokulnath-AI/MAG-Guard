@@ -38,6 +38,10 @@ class MemoryStoreInterface(ABC):
         """Promote CANDIDATE lessons to ACTIVE or mark them REJECTED."""
 
     @abstractmethod
+    def record_lesson_outcome(self, lesson_id: str, *, passed: bool) -> None:
+        """Track downstream verification outcomes for an active lesson and auto-demote failures."""
+
+    @abstractmethod
     def get_active_lessons(
         self, query: str = "", include_ids: list[str] | None = None, limit: int = 5
     ) -> list[dict[str, Any]]:
