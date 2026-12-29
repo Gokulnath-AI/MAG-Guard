@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import ast
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
 import re
+import time
 from pathlib import Path
-from typing import Callable, Optional, Type, TypeVar
+from typing import Any, Callable, Optional, Type, TypeVar
 
 import ollama
 from dotenv import load_dotenv
@@ -152,6 +154,7 @@ class LLMClient:
         self.mode = mode
         self.mock_fn = mock_fn
         self._cache: dict[str, str] = {}
+        self.call_history: list[dict[str, Any]] = []
         self._load_cache()
 
     def _load_cache(self) -> None:
@@ -198,48 +201,72 @@ class LLMClient:
         fmt: dict | str | None = None,
         temperature: float | None = None,
     ) -> str:
-        if self.mock_fn is not None:
-            return self.mock_fn(system, user, tag)
+        t0 = time.perf_counter()
+        timestamp = datetime.now(timezone.utc).isoformat()
+        text = ""
+        error_msg: str | None = None
+        try:
+            if self.mock_fn is not None:
+                text = self.mock_fn(system, user, tag)
+                return text
 
-        key = cache_key(self.model, system, user, tag)
-        if self.mode == "replay":
-            if key in self._cache:
-                return self._cache[key]
-            raise ReplayCacheMissError(f"Replay cache miss for model '{self.model}' ({tag})")
+            key = cache_key(self.model, system, user, tag)
+            if self.mode == "replay":
+                if key in self._cache:
+                    text = self._cache[key]
+                    return text
+                raise ReplayCacheMissError(f"Replay cache miss for model '{self.model}' ({tag})")
 
-        if is_cloud_model(self.model):
-            raise ValueError(f"Cloud model '{self.model}' is blocked in local-only mode.")
+            if is_cloud_model(self.model):
+                raise ValueError(f"Cloud model '{self.model}' is blocked in local-only mode.")
 
-        temp = self.temperature if temperature is None else temperature
-        client = ollama.Client(host=self.ollama_host, timeout=self.timeout_s)
-        kwargs: dict = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-            "options": {
-                "temperature": temp,
-                "seed": self.seed,
-                "num_ctx": self.num_ctx,
-                "num_predict": self.num_predict,
-            },
-            "think": self.think,
-            "keep_alive": "30m",
-        }
-        if fmt is not None:
-            kwargs["format"] = fmt
+            temp = self.temperature if temperature is None else temperature
+            client = ollama.Client(host=self.ollama_host, timeout=self.timeout_s)
+            kwargs: dict = {
+                "model": self.model,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                "options": {
+                    "temperature": temp,
+                    "seed": self.seed,
+                    "num_ctx": self.num_ctx,
+                    "num_predict": self.num_predict,
+                },
+                "think": self.think,
+                "keep_alive": "30m",
+            }
+            if fmt is not None:
+                kwargs["format"] = fmt
 
-        resp = client.chat(**kwargs)
-        content = getattr(getattr(resp, "message", None), "content", None)
-        if content is None and isinstance(resp, dict):
-            content = resp.get("message", {}).get("content", "")
-        text = str(content or "")
+            resp = client.chat(**kwargs)
+            content = getattr(getattr(resp, "message", None), "content", None)
+            if content is None and isinstance(resp, dict):
+                content = resp.get("message", {}).get("content", "")
+            text = str(content or "")
 
-        if self.mode == "record":
-            self._cache[key] = text
-            self._save_cache()
-        return text
+            if self.mode == "record":
+                self._cache[key] = text
+                self._save_cache()
+            return text
+        except Exception as exc:
+            error_msg = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            self.call_history.append(
+                {
+                    "timestamp": timestamp,
+                    "model": self.model,
+                    "mode": self.mode,
+                    "tag": tag,
+                    "system_prompt": system,
+                    "user_prompt": user,
+                    "raw_response": text,
+                    "latency_s": round(time.perf_counter() - t0, 4),
+                    "error": error_msg,
+                }
+            )
 
     def chat_json(
         self,

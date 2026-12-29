@@ -87,9 +87,11 @@ class MemoryCurator(CuratorInterface):
             )
 
         user_prompt = self.build_prompt(user_input, provenance=provenance)
+        llm_error: str | None = None
         try:
             decision = self.llm.chat_json(CURATOR_SYSTEM, user_prompt, AUDNDecision, tag="curator")
         except (LLMParseError, ConnectionError, TimeoutError, OSError) as exc:
+            llm_error = f"{type(exc).__name__}: {exc}"
             fallback_action = "QUARANTINE" if provenance == "UNTRUSTED_EXTERNAL" else "NONE"
             decision = AUDNDecision(
                 action=fallback_action,
@@ -97,13 +99,16 @@ class MemoryCurator(CuratorInterface):
                 scope="default",
                 target_memory_id=None,
                 cleaned_fact=None,
-                reason=f"Curator fallback ({fallback_action}) due to {type(exc).__name__}: {exc}",
+                reason=f"Curator fallback ({fallback_action}) due to {llm_error}",
             )
 
-        return self.store.apply_audn_decision(
+        result = self.store.apply_audn_decision(
             decision,
             raw_input=user_input,
             provenance=provenance,
             event_id=event_id,
             claimed_provenance=claimed_provenance,
         )
+        if llm_error is not None:
+            result["llm_error"] = llm_error
+        return result
