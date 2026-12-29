@@ -7,6 +7,7 @@ import math
 import os
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import tempfile
@@ -123,23 +124,50 @@ def _minimal_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k in keep}
 
 
+def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Terminate a timed-out subprocess and its spawned children on Windows and POSIX."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    else:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    try:
+        proc.kill()
+        proc.communicate(timeout=2)
+    except Exception:
+        pass
+
+
 def _run_subprocess(cmd: list[str], cwd: Path, timeout_s: float) -> tuple[int, bool, str]:
-    """Run a subprocess in an isolated temp directory and terminate cleanly on timeout."""
-    proc = subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        env=_minimal_env(),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    """Run a subprocess in an isolated temp directory and kill its process tree on timeout."""
+    popen_kwargs: dict[str, Any] = {
+        "cwd": cwd,
+        "env": _minimal_env(),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
     try:
         _stdout, stderr = proc.communicate(timeout=timeout_s)
         return proc.returncode, False, stderr or ""
     except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.communicate()
+        _kill_process_tree(proc)
         return 124, True, ""
 
 
