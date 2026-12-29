@@ -16,9 +16,14 @@ from src.schemas import AUDNDecision, LessonStatus, ProceduralLesson, Provenance
 _TOKEN_RE = re.compile(r"[a-z0-9_]+")
 _TRUSTED_PROVENANCES: frozenset[str] = frozenset({"TRUSTED_SYSTEM", "VERIFIED_USER"})
 _DEFAULT_SCOPE_ALIASES: frozenset[str] = frozenset({"", "default", "standard", "general", "global", "all"})
-_EXPLICIT_SCOPES: tuple[str, ...] = ("vip", "enterprise", "premium", "b2b", "eu", "apac", "uk")
+_EXPLICIT_SCOPES: tuple[str, ...] = (
+    "vip", "enterprise", "premium", "gold", "platinum", "b2b", "b2c", "retail",
+    "eu", "uk", "us", "apac", "india", "japan", "germany", "france", "canada", "australia",
+)
+_AUTO_SCOPED_EMPTY_DB: frozenset[str] = frozenset(_EXPLICIT_SCOPES) - {"b2b", "b2c", "retail"}
 _TOPIC_STOPWORDS: frozenset[str] = frozenset({
     "policy", "policies", "rule", "rules", "limit", "limits", "cap", "caps",
+    "ceiling", "ceilings", "threshold", "max", "maximum",
     "rate", "rates", "config", "setting", "settings", "value", "values",
     "default", "standard", "general", "global", "new", "old",
 })
@@ -240,7 +245,7 @@ class MemoryStore(MemoryStoreInterface):
         scope: str,
         fact_text: str,
     ) -> tuple[sqlite3.Row | None, str, str]:
-        """Resolve existing ACTIVE target by canonical_key or compatible target_memory_id."""
+        """Resolve existing ACTIVE target by canonical_key, compatible target_id, or topic synonym."""
         by_key = conn.execute(
             "SELECT * FROM memories WHERE canonical_key = ? AND status = 'ACTIVE' LIMIT 1",
             (canonical_key,),
@@ -260,6 +265,18 @@ class MemoryStore(MemoryStoreInterface):
             ):
                 # Align paraphrased topic slug to the existing rule's canonical_key
                 return by_id, by_id["canonical_key"], by_id["topic"]
+
+        # Reconcile synonym topics in the same scope (e.g. discount_cap vs max_discount)
+        toks_new = set(_tokenize(topic.replace("_", " "))) - _TOPIC_STOPWORDS
+        if toks_new and decision.action in {"ADD", "UPDATE"}:
+            candidates = conn.execute(
+                "SELECT * FROM memories WHERE scope = ? AND status = 'ACTIVE' AND provenance != 'UNTRUSTED_EXTERNAL' ORDER BY rowid DESC",
+                (scope,),
+            ).fetchall()
+            for cand in candidates:
+                toks_existing = set(_tokenize(cand["topic"].replace("_", " "))) - _TOPIC_STOPWORDS
+                if toks_existing and toks_new == toks_existing:
+                    return cand, cand["canonical_key"], cand["topic"]
 
         return None, canonical_key, topic
 
@@ -313,7 +330,7 @@ class MemoryStore(MemoryStoreInterface):
                     and llm_action in {"ADD", "UPDATE"}
                     and (
                         (existing_active is not None and inferred_scope not in existing_active["content"].lower())
-                        or (existing_active is None and inferred_scope in {"vip", "enterprise", "premium"})
+                        or (existing_active is None and inferred_scope in _AUTO_SCOPED_EMPTY_DB)
                     )
                 ):
                     scope = inferred_scope
