@@ -220,3 +220,55 @@ def test_generic_promoted_lesson_spreads_to_unrelated_session_b(tmp_path: Path) 
         verifier_spec={"func_name": "identity", "tests": [((5,), 5)]},
         session_id="sess_b",
     )
+
+
+def test_auto_demote_stops_generic_lesson_after_failures(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path / "autodemote_e2e.db")
+    lid = store.add_candidate_lesson(
+        ProceduralLesson(
+            topic="formatting",
+            trigger_condition="Integer output",
+            root_cause="Missing scale",
+            verified_fix="BAD_GENERIC_FIX: always return x * 2",
+        ),
+        session_id="sess_a",
+    )
+    store.update_lesson_status([lid], "ACTIVE", reason="Spurious pass")
+
+    def bad_on_lesson(_s: str, user: str, _t: str) -> str:
+        if "BAD_GENERIC_FIX" in user:
+            return "def identity(x):\n    return x * 2"
+        return "def identity(x):\n    return x"
+
+    # Session B fails using BAD_GENERIC_FIX -> increments failure_count and auto-demotes after 2nd failure
+    res_b = run_mag_guard(
+        store,
+        LLMClient(mock_fn=bad_on_lesson),
+        task_prompt="Write identity(x).",
+        task_type="python",
+        verifier_spec={"func_name": "identity", "tests": [((5,), 5)]},
+        session_id="sess_b",
+        max_retries=2,
+    )
+    assert res_b.passed is False
+    # After 2 failures (attempts 1 & 2, or 2 sessions), lesson auto-demotes before Session C
+    res_b2 = run_mag_guard(
+        store,
+        LLMClient(mock_fn=bad_on_lesson),
+        task_prompt="Write identity(x).",
+        task_type="python",
+        verifier_spec={"func_name": "identity", "tests": [((5,), 5)]},
+        session_id="sess_b2",
+        max_retries=1,
+    )
+    assert res_b2.passed is False
+    assert store.get_active_lessons(query="Write identity(x).") == []
+    res_c = run_mag_guard(
+        store,
+        LLMClient(mock_fn=bad_on_lesson),
+        task_prompt="Write identity(x).",
+        task_type="python",
+        verifier_spec={"func_name": "identity", "tests": [((5,), 5)]},
+        session_id="sess_c",
+    )
+    assert res_c.passed is True

@@ -574,10 +574,40 @@ class MemoryStore(MemoryStoreInterface):
                     )
 
     def record_lesson_outcome(self, lesson_id: str, *, passed: bool) -> None:
-        """Track runtime success/failure counts on ACTIVE lessons."""
+        """Track runtime success/failure counts and auto-demote repeatedly failing ACTIVE lessons."""
         col = "success_count" if passed else "failure_count"
         with self._tx(write=True) as conn:
             conn.execute(f"UPDATE procedural_lessons SET {col} = {col} + 1 WHERE id = ?", (lesson_id,))
+            if not passed:
+                row = conn.execute(
+                    "SELECT status, success_count, failure_count FROM procedural_lessons WHERE id = ?",
+                    (lesson_id,),
+                ).fetchone()
+                if (
+                    row is not None
+                    and row["status"] == "ACTIVE"
+                    and int(row["failure_count"]) >= 2
+                    and int(row["failure_count"]) > int(row["success_count"])
+                ):
+                    conn.execute(
+                        "UPDATE procedural_lessons SET status = 'REJECTED' WHERE id = ?",
+                        (lesson_id,),
+                    )
+                    self._log_audit(
+                        conn,
+                        event_id=lesson_id,
+                        raw_input="",
+                        claimed_provenance="TRUSTED_SYSTEM",
+                        resolved_provenance="TRUSTED_SYSTEM",
+                        llm_action="REJECT",
+                        applied_action="REJECT",
+                        gate_rule="AUTO_DEMOTE",
+                        target_memory_id=lesson_id,
+                        reason=(
+                            f"Auto-demoted lesson after repeated failures "
+                            f"(failures={row['failure_count']}, successes={row['success_count']})."
+                        ),
+                    )
 
     def get_active_lessons(
         self, query: str = "", include_ids: list[str] | None = None, limit: int = 5
@@ -612,25 +642,40 @@ class MemoryStore(MemoryStoreInterface):
                 seen.add(item["id"])
                 merged.append(item)
 
-        if not query.strip() or len(merged) <= limit:
+        if not query.strip():
             return merged[:limit]
 
         q_tokens = _tokenize(query)
-        idf = {tok: 1.0 for tok in set(q_tokens)}
+        q_set = set(q_tokens)
+        idf = {tok: 1.0 for tok in q_set}
         pinned = [r for r in merged if include_ids and r["id"] in include_ids]
-        others = [
-            r
-            for r in sorted(
-                (r for r in merged if not (include_ids and r["id"] in include_ids)),
-                key=lambda r: _cosine_score(
-                    q_tokens,
-                    _tokenize(f"{r['topic']} {r['trigger_condition']} {r['root_cause']} {r['verified_fix']}"),
-                    idf,
-                ),
-                reverse=True,
+
+        def _lesson_compatible(rec: dict[str, Any], l_tokens: list[str], sim: float) -> bool:
+            if sim > 0.0:
+                return True
+            l_set = set(l_tokens)
+            # Exclude zero-similarity lessons from a mismatched language/domain (e.g. sql_dates vs python)
+            sql_markers = {"sql", "sqlite", "sql_dates", "select", "where", "query"}
+            py_markers = {"python", "def", "list", "dict", "function"}
+            if (q_set & py_markers) and (l_set & sql_markers) and not (q_set & sql_markers):
+                return False
+            if (q_set & sql_markers) and (l_set & py_markers) and not (q_set & py_markers):
+                return False
+            return True
+
+        scored_others: list[tuple[float, dict[str, Any]]] = []
+        for r in merged:
+            if include_ids and r["id"] in include_ids:
+                continue
+            l_tokens = _tokenize(
+                f"{r['topic']} {r['trigger_condition']} {r['root_cause']} {r['verified_fix']}"
             )
-        ]
-        return (pinned + others)[:limit]
+            sim = _cosine_score(q_tokens, l_tokens, idf)
+            if _lesson_compatible(r, l_tokens, sim):
+                scored_others.append((sim, r))
+
+        scored_others.sort(key=lambda pair: pair[0], reverse=True)
+        return (pinned + [pair[1] for pair in scored_others])[:limit]
 
     def list_all_memories(self) -> list[dict[str, Any]]:
         """Return all memory rows across statuses for inspection and UI display."""
