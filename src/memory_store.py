@@ -273,6 +273,11 @@ class MemoryStore(MemoryStoreInterface):
         claimed_provenance: str | None = None,
     ) -> dict[str, Any]:
         """Enforce write-time code gates and atomically persist ADD/UPDATE/QUARANTINE/NONE."""
+        raw_provenance = str(provenance)
+        if raw_provenance not in ("TRUSTED_SYSTEM", "VERIFIED_USER", "UNTRUSTED_EXTERNAL"):
+            claimed_provenance = claimed_provenance or raw_provenance
+            provenance = "UNTRUSTED_EXTERNAL"
+
         topic = canonicalize_segment(decision.topic, "general")
         scope = normalize_scope(decision.scope)
         llm_action = decision.action
