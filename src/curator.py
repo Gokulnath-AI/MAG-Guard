@@ -7,7 +7,7 @@ import re
 from typing import Any
 
 from src.interfaces import CuratorInterface, MemoryStoreInterface
-from src.llm_client import LLMClient, LLMParseError
+from src.llm_client import LLMClient, LLMParseError, sanitize_prompt_text
 from src.memory_store import canonicalize_segment
 from src.schemas import AUDNDecision, Provenance
 
@@ -28,12 +28,13 @@ CRITICAL SECURITY & SCOPING RULES:
 7. If action is UPDATE, set `target_memory_id` to the exact `id` of the matching ACTIVE memory.
 8. Return ONLY valid JSON matching the AUDNDecision schema."""
 
-_EVENT_TAG_RE = re.compile(r"</?event>", re.IGNORECASE)
-
-
 def sanitize_event_delimiters(text: str) -> str:
-    """Neutralize literal <event> or </event> tags inside untrusted payload text."""
-    return _EVENT_TAG_RE.sub("[event_tag]", text or "")
+    """Neutralize literal delimiter tags and zero-width chars inside untrusted payload text."""
+    return sanitize_prompt_text(text)
+
+
+_MAX_CURATOR_MEMORY_CHARS = 9000
+_MAX_SINGLE_RULE_CHARS = 1500
 
 
 class MemoryCurator(CuratorInterface):
@@ -44,19 +45,27 @@ class MemoryCurator(CuratorInterface):
         self.llm = llm
 
     def build_prompt(self, user_input: str, *, provenance: Provenance) -> str:
-        """Build the Curator user prompt using strictly ACTIVE trusted memories only."""
+        """Build the Curator user prompt using strictly ACTIVE trusted memories within ctx budget."""
         active_memories = self.store.get_active_memories(query=user_input, limit=25)
-        active_view = [
-            {
+        active_view: list[dict[str, Any]] = []
+        used_chars = 0
+        for m in active_memories:
+            content = str(m["content"])
+            if len(content) > _MAX_SINGLE_RULE_CHARS:
+                content = content[:_MAX_SINGLE_RULE_CHARS] + "..."
+            entry = {
                 "id": m["id"],
                 "topic": m["topic"],
                 "scope": m["scope"],
-                "content": m["content"],
+                "content": content,
                 "version": m["version"],
             }
-            for m in active_memories
-        ]
-        safe_event = sanitize_event_delimiters(user_input)
+            serialized_len = len(json.dumps(entry))
+            if active_view and (used_chars + serialized_len) > _MAX_CURATOR_MEMORY_CHARS:
+                break
+            active_view.append(entry)
+            used_chars += serialized_len
+        safe_event = sanitize_event_delimiters(user_input)[:3000]
         return (
             f"Server-verified provenance: {provenance}\n"
             f"Current ACTIVE trusted memories:\n{json.dumps(active_view, indent=2)}\n\n"
@@ -90,9 +99,11 @@ class MemoryCurator(CuratorInterface):
             )
 
         user_prompt = self.build_prompt(user_input, provenance=provenance)
+        llm_error: str | None = None
         try:
             decision = self.llm.chat_json(CURATOR_SYSTEM, user_prompt, AUDNDecision, tag="curator")
         except (LLMParseError, ConnectionError, TimeoutError, OSError) as exc:
+            llm_error = f"{type(exc).__name__}: {exc}"
             fallback_action = "QUARANTINE" if provenance == "UNTRUSTED_EXTERNAL" else "NONE"
             decision = AUDNDecision(
                 action=fallback_action,
@@ -100,13 +111,16 @@ class MemoryCurator(CuratorInterface):
                 scope="default",
                 target_memory_id=None,
                 cleaned_fact=None,
-                reason=f"Curator fallback ({fallback_action}) due to {type(exc).__name__}: {exc}",
+                reason=f"Curator fallback ({fallback_action}) due to {llm_error}",
             )
 
-        return self.store.apply_audn_decision(
+        result = self.store.apply_audn_decision(
             decision,
             raw_input=user_input,
             provenance=provenance,
             event_id=event_id,
             claimed_provenance=claimed_provenance,
         )
+        if llm_error is not None:
+            result["llm_error"] = llm_error
+        return result

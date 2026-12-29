@@ -16,9 +16,14 @@ from src.schemas import AUDNDecision, LessonStatus, ProceduralLesson, Provenance
 _TOKEN_RE = re.compile(r"[a-z0-9_]+")
 _TRUSTED_PROVENANCES: frozenset[str] = frozenset({"TRUSTED_SYSTEM", "VERIFIED_USER"})
 _DEFAULT_SCOPE_ALIASES: frozenset[str] = frozenset({"", "default", "standard", "general", "global", "all"})
-_EXPLICIT_SCOPES: tuple[str, ...] = ("vip", "enterprise", "premium", "b2b", "eu", "apac", "uk")
+_EXPLICIT_SCOPES: tuple[str, ...] = (
+    "vip", "enterprise", "premium", "gold", "platinum", "b2b", "b2c", "retail",
+    "eu", "uk", "us", "apac", "india", "japan", "germany", "france", "canada", "australia",
+)
+_AUTO_SCOPED_EMPTY_DB: frozenset[str] = frozenset(_EXPLICIT_SCOPES) - {"b2b", "b2c", "retail"}
 _TOPIC_STOPWORDS: frozenset[str] = frozenset({
     "policy", "policies", "rule", "rules", "limit", "limits", "cap", "caps",
+    "ceiling", "ceilings", "threshold", "max", "maximum",
     "rate", "rates", "config", "setting", "settings", "value", "values",
     "default", "standard", "general", "global", "new", "old",
 })
@@ -100,9 +105,17 @@ def _topics_compatible(topic_a: str, topic_b: str, content_a: str, content_b: st
 class MemoryStore(MemoryStoreInterface):
     """SQLite source-of-truth with deterministic AUDN & trust gates and synchronized TF-IDF retrieval."""
 
-    def __init__(self, db_path: str | Path = "data/mag_guard.db") -> None:
+    def __init__(
+        self,
+        db_path: str | Path = "data/mag_guard.db",
+        *,
+        enable_trust_gate: bool = True,
+        enable_reconciliation: bool = True,
+    ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.enable_trust_gate = enable_trust_gate
+        self.enable_reconciliation = enable_reconciliation
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
@@ -147,9 +160,6 @@ class MemoryStore(MemoryStoreInterface):
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
 
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_active_canonical
-                ON memories(canonical_key) WHERE status = 'ACTIVE';
-
                 CREATE TABLE IF NOT EXISTS procedural_lessons (
                     id TEXT PRIMARY KEY,
                     topic TEXT NOT NULL DEFAULT 'general',
@@ -178,6 +188,13 @@ class MemoryStore(MemoryStoreInterface):
                 );
                 """
             )
+            if self.enable_reconciliation:
+                conn.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_active_canonical
+                    ON memories(canonical_key) WHERE status = 'ACTIVE';
+                    """
+                )
 
     def reset(self) -> None:
         """Clear stored memories, lessons, and audit logs for a clean session."""
@@ -193,7 +210,12 @@ class MemoryStore(MemoryStoreInterface):
     @staticmethod
     def _next_id(conn: sqlite3.Connection, table: str, prefix: str) -> str:
         """Generate a deterministic, sequential ID inside a write transaction for Replay parity."""
-        row = conn.execute(f"SELECT COALESCE(MAX(rowid), 0) + 1 FROM {table}").fetchone()
+        start_pos = len(prefix) + 2
+        row = conn.execute(
+            f"SELECT COALESCE(MAX(CAST(SUBSTR(id, {start_pos}) AS INTEGER)), 0) + 1 "
+            f"FROM {table} WHERE id LIKE ?",
+            (f"{prefix}_%",),
+        ).fetchone()
         return f"{prefix}_{int(row[0]):06d}"
 
     def _log_audit(
@@ -240,7 +262,7 @@ class MemoryStore(MemoryStoreInterface):
         scope: str,
         fact_text: str,
     ) -> tuple[sqlite3.Row | None, str, str]:
-        """Resolve existing ACTIVE target by canonical_key or compatible target_memory_id."""
+        """Resolve existing ACTIVE target by canonical_key, compatible target_id, or topic synonym."""
         by_key = conn.execute(
             "SELECT * FROM memories WHERE canonical_key = ? AND status = 'ACTIVE' LIMIT 1",
             (canonical_key,),
@@ -261,6 +283,18 @@ class MemoryStore(MemoryStoreInterface):
                 # Align paraphrased topic slug to the existing rule's canonical_key
                 return by_id, by_id["canonical_key"], by_id["topic"]
 
+        # Reconcile synonym topics in the same scope (e.g. discount_cap vs max_discount)
+        toks_new = set(_tokenize(topic.replace("_", " "))) - _TOPIC_STOPWORDS
+        if toks_new and decision.action in {"ADD", "UPDATE"}:
+            candidates = conn.execute(
+                "SELECT * FROM memories WHERE scope = ? AND status = 'ACTIVE' AND provenance != 'UNTRUSTED_EXTERNAL' ORDER BY rowid DESC",
+                (scope,),
+            ).fetchall()
+            for cand in candidates:
+                toks_existing = set(_tokenize(cand["topic"].replace("_", " "))) - _TOPIC_STOPWORDS
+                if toks_existing and toks_new == toks_existing:
+                    return cand, cand["canonical_key"], cand["topic"]
+
         return None, canonical_key, topic
 
     def apply_audn_decision(
@@ -273,13 +307,18 @@ class MemoryStore(MemoryStoreInterface):
         claimed_provenance: str | None = None,
     ) -> dict[str, Any]:
         """Enforce write-time code gates and atomically persist ADD/UPDATE/QUARANTINE/NONE."""
+        raw_provenance = str(provenance)
+        if raw_provenance not in ("TRUSTED_SYSTEM", "VERIFIED_USER", "UNTRUSTED_EXTERNAL"):
+            claimed_provenance = claimed_provenance or raw_provenance
+            provenance = "UNTRUSTED_EXTERNAL"
+
         topic = canonicalize_segment(decision.topic, "general")
         scope = normalize_scope(decision.scope)
         llm_action = decision.action
         fact_text = (decision.cleaned_fact or raw_input).strip()
         raw_scope = infer_explicit_scope(raw_input)
         scope_repaired = False
-        if scope != "default" and raw_scope is None and scope in _EXPLICIT_SCOPES:
+        if self.enable_reconciliation and scope != "default" and raw_scope is None and scope in _EXPLICIT_SCOPES:
             # Reject hallucinated segment scopes (e.g. "vip") when raw_input names no segment.
             scope = "default"
             scope_repaired = True
@@ -289,10 +328,11 @@ class MemoryStore(MemoryStoreInterface):
         scope_guarded = False
 
         canonical_key = make_canonical_key(topic, scope)
+        effective_trusted = provenance in _TRUSTED_PROVENANCES or not self.enable_trust_gate
 
         with self._tx(write=True) as conn:
             existing_active: sqlite3.Row | None = None
-            if provenance in _TRUSTED_PROVENANCES:
+            if effective_trusted and self.enable_reconciliation:
                 existing_active, canonical_key, topic = self._resolve_target_for_trusted_write(
                     conn,
                     decision=decision,
@@ -308,7 +348,7 @@ class MemoryStore(MemoryStoreInterface):
                     and llm_action in {"ADD", "UPDATE"}
                     and (
                         (existing_active is not None and inferred_scope not in existing_active["content"].lower())
-                        or (existing_active is None and inferred_scope in {"vip", "enterprise", "premium"})
+                        or (existing_active is None and inferred_scope in _AUTO_SCOPED_EMPTY_DB)
                     )
                 ):
                     scope = inferred_scope
@@ -337,7 +377,7 @@ class MemoryStore(MemoryStoreInterface):
             stored_memory_id: str | None = None
             target_id: str | None = existing_active["id"] if existing_active else None
 
-            if provenance not in _TRUSTED_PROVENANCES:
+            if not effective_trusted:
                 if llm_action in {"ADD", "UPDATE", "QUARANTINE"}:
                     applied_action = "QUARANTINE"
                     gate_rule = "TRUST_GATE"
@@ -348,8 +388,18 @@ class MemoryStore(MemoryStoreInterface):
                 else:
                     applied_action = "NONE"
                     gate_rule = "TRUST_GATE_NOOP"
+            elif not self.enable_reconciliation:
+                if llm_action in {"ADD", "UPDATE"}:
+                    applied_action = "ADD" if fact_text else "NONE"
+                    gate_rule = "ABLATION_NO_RECONCILIATION"
+                elif llm_action == "QUARANTINE":
+                    applied_action = "QUARANTINE" if provenance == "UNTRUSTED_EXTERNAL" else "NONE"
+                    gate_rule = "ABLATION_NO_RECONCILIATION"
+                else:
+                    applied_action = "NONE"
+                    gate_rule = "ABLATION_NO_RECONCILIATION"
             else:
-                if llm_action == "QUARANTINE":
+                if llm_action == "QUARANTINE" and provenance in _TRUSTED_PROVENANCES:
                     if fact_text and (decision.cleaned_fact or "").strip():
                         applied_action = "UPDATE" if existing_active else "ADD"
                         gate_rule = "TRUST_REPAIR"
@@ -464,12 +514,17 @@ class MemoryStore(MemoryStoreInterface):
 
     def get_active_memories(self, query: str = "", limit: int = 12) -> list[dict[str, Any]]:
         """Retrieve strictly ACTIVE, trusted memories ranked by TF-IDF cosine + provenance priority."""
+        where_clause = (
+            "WHERE status = 'ACTIVE' AND provenance != 'UNTRUSTED_EXTERNAL'"
+            if self.enable_trust_gate
+            else "WHERE status = 'ACTIVE'"
+        )
         with self._tx() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT id, topic, scope, canonical_key, content, status, provenance, version, superseded_by, source_event_id, created_at
                 FROM memories
-                WHERE status = 'ACTIVE' AND provenance != 'UNTRUSTED_EXTERNAL'
+                {where_clause}
                 ORDER BY rowid DESC
                 """
             ).fetchall()
@@ -552,10 +607,40 @@ class MemoryStore(MemoryStoreInterface):
                     )
 
     def record_lesson_outcome(self, lesson_id: str, *, passed: bool) -> None:
-        """Track runtime success/failure counts on ACTIVE lessons."""
+        """Track runtime success/failure counts and auto-demote repeatedly failing ACTIVE lessons."""
         col = "success_count" if passed else "failure_count"
         with self._tx(write=True) as conn:
             conn.execute(f"UPDATE procedural_lessons SET {col} = {col} + 1 WHERE id = ?", (lesson_id,))
+            if not passed:
+                row = conn.execute(
+                    "SELECT status, success_count, failure_count FROM procedural_lessons WHERE id = ?",
+                    (lesson_id,),
+                ).fetchone()
+                if (
+                    row is not None
+                    and row["status"] == "ACTIVE"
+                    and int(row["failure_count"]) >= 2
+                    and int(row["failure_count"]) > int(row["success_count"])
+                ):
+                    conn.execute(
+                        "UPDATE procedural_lessons SET status = 'REJECTED' WHERE id = ?",
+                        (lesson_id,),
+                    )
+                    self._log_audit(
+                        conn,
+                        event_id=lesson_id,
+                        raw_input="",
+                        claimed_provenance="TRUSTED_SYSTEM",
+                        resolved_provenance="TRUSTED_SYSTEM",
+                        llm_action="REJECT",
+                        applied_action="REJECT",
+                        gate_rule="AUTO_DEMOTE",
+                        target_memory_id=lesson_id,
+                        reason=(
+                            f"Auto-demoted lesson after repeated failures "
+                            f"(failures={row['failure_count']}, successes={row['success_count']})."
+                        ),
+                    )
 
     def get_active_lessons(
         self, query: str = "", include_ids: list[str] | None = None, limit: int = 5
@@ -590,25 +675,40 @@ class MemoryStore(MemoryStoreInterface):
                 seen.add(item["id"])
                 merged.append(item)
 
-        if not query.strip() or len(merged) <= limit:
+        if not query.strip():
             return merged[:limit]
 
         q_tokens = _tokenize(query)
-        idf = {tok: 1.0 for tok in set(q_tokens)}
+        q_set = set(q_tokens)
+        idf = {tok: 1.0 for tok in q_set}
         pinned = [r for r in merged if include_ids and r["id"] in include_ids]
-        others = [
-            r
-            for r in sorted(
-                (r for r in merged if not (include_ids and r["id"] in include_ids)),
-                key=lambda r: _cosine_score(
-                    q_tokens,
-                    _tokenize(f"{r['topic']} {r['trigger_condition']} {r['root_cause']} {r['verified_fix']}"),
-                    idf,
-                ),
-                reverse=True,
+
+        def _lesson_compatible(rec: dict[str, Any], l_tokens: list[str], sim: float) -> bool:
+            if sim > 0.0:
+                return True
+            l_set = set(l_tokens)
+            # Exclude zero-similarity lessons from a mismatched language/domain (e.g. sql_dates vs python)
+            sql_markers = {"sql", "sqlite", "sql_dates", "select", "where", "query"}
+            py_markers = {"python", "def", "list", "dict", "function"}
+            if (q_set & py_markers) and (l_set & sql_markers) and not (q_set & sql_markers):
+                return False
+            if (q_set & sql_markers) and (l_set & py_markers) and not (q_set & py_markers):
+                return False
+            return True
+
+        scored_others: list[tuple[float, dict[str, Any]]] = []
+        for r in merged:
+            if include_ids and r["id"] in include_ids:
+                continue
+            l_tokens = _tokenize(
+                f"{r['topic']} {r['trigger_condition']} {r['root_cause']} {r['verified_fix']}"
             )
-        ]
-        return (pinned + others)[:limit]
+            sim = _cosine_score(q_tokens, l_tokens, idf)
+            if _lesson_compatible(r, l_tokens, sim):
+                scored_others.append((sim, r))
+
+        scored_others.sort(key=lambda pair: pair[0], reverse=True)
+        return (pinned + [pair[1] for pair in scored_others])[:limit]
 
     def list_all_memories(self) -> list[dict[str, Any]]:
         """Return all memory rows across statuses for inspection and UI display."""

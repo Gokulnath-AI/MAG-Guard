@@ -6,6 +6,8 @@ import json
 import math
 import os
 import re
+import secrets
+import signal
 import subprocess
 import sys
 import tempfile
@@ -19,7 +21,10 @@ from src.schemas import TaskType, VerificationResult
 _ADDR_RE = re.compile(r"0x[0-9A-Fa-f]+")
 
 _PYTHON_HARNESS = r"""
-import contextlib, io, json, math, runpy, sys, traceback
+import contextlib, io, json, math, os, runpy, sys, traceback
+
+_RESULT_TOKEN = sys.argv.pop(2)
+_RESULT_FILE = f"results_{_RESULT_TOKEN}.json"
 
 try:
     import resource
@@ -41,34 +46,66 @@ def describe(exc):
 with open("calls.json", encoding="utf-8") as fh:
     func_name, calls = json.load(fh)
 
-results = []
-with contextlib.redirect_stdout(io.StringIO()):
-    try:
-        namespace = runpy.run_path("candidate.py")
-        func = namespace.get(func_name)
-        if not callable(func):
-            raise NameError(f"Code does not define callable '{func_name}'")
-        for call in calls:
-            args = call.get("args", [])
-            kwargs = call.get("kwargs", {})
-            try:
-                value = func(*args, **kwargs)
-                try:
-                    json.dumps(value)
-                    results.append({"value": value})
-                except (TypeError, ValueError):
-                    results.append({"error": f"returned non-JSON-serializable type {type(value).__name__}"})
-            except BaseException as exc:
-                results.append({"error": describe(exc)})
-    except BaseException as exc:
-        results = [{"error": "could not load code: " + describe(exc)}]
+_CANDIDATE_PATH = os.path.realpath("candidate.py")
+_ALLOWED_STDLIB = tuple(
+    os.path.realpath(p)
+    for p in {sys.prefix, sys.base_prefix, sys.exec_prefix, os.path.dirname(os.__file__)}
+    if p
+)
+_OUT_FH = open(_RESULT_FILE, "w", encoding="utf-8")
 
-with open("results.json", "w", encoding="utf-8") as fh:
-    json.dump(results, fh)
+def _sandbox_audit(event, args):
+    if event.startswith(("socket.", "subprocess.")) or event in {"os.system", "os.startfile", "os.popen"}:
+        raise PermissionError(f"Sandbox blocked network/exec operation: {event}")
+    if event == "open" and args:
+        path = args[0]
+        if isinstance(path, int):
+            return
+        mode = str(args[1]) if len(args) > 1 and args[1] is not None else "r"
+        flags = args[2] if len(args) > 2 and isinstance(args[2], int) else 0
+        if any(m in mode for m in ("w", "a", "x", "+")) or (flags & (getattr(os, "O_WRONLY", 1) | getattr(os, "O_RDWR", 2) | getattr(os, "O_CREAT", 0))):
+            raise PermissionError("Sandbox blocked file write")
+        resolved = os.path.realpath(os.fsdecode(path))
+        if resolved == _CANDIDATE_PATH:
+            return
+        if any(resolved == base or resolved.startswith(base + os.sep) for base in _ALLOWED_STDLIB):
+            return
+        raise PermissionError("Sandbox blocked external file read")
+
+sys.addaudithook(_sandbox_audit)
+
+results = []
+try:
+    with contextlib.redirect_stdout(io.StringIO()):
+        try:
+            namespace = runpy.run_path("candidate.py")
+            func = namespace.get(func_name)
+            if not callable(func):
+                raise NameError(f"Code does not define callable '{func_name}'")
+            for call in calls:
+                args = call.get("args", [])
+                kwargs = call.get("kwargs", {})
+                try:
+                    value = func(*args, **kwargs)
+                    try:
+                        json.dumps(value)
+                        results.append({"value": value})
+                    except (TypeError, ValueError):
+                        results.append({"error": f"returned non-JSON-serializable type {type(value).__name__}"})
+                except BaseException as exc:
+                    results.append({"error": describe(exc)})
+        except BaseException as exc:
+            results = [{"error": "could not load code: " + describe(exc)}]
+    _OUT_FH.write(json.dumps({"token": _RESULT_TOKEN, "results": results}))
+finally:
+    _OUT_FH.close()
 """
 
 _SQL_HARNESS = r"""
 import json, math, sqlite3, sys
+
+_SQL_TOKEN = sys.argv.pop(2)
+_SQL_RESULT_FILE = f"sql_results_{_SQL_TOKEN}.json"
 
 try:
     import resource
@@ -100,13 +137,13 @@ try:
 
     cur = conn.execute(query_sql)
     rows = [list(r) for r in cur.fetchall()]
-    output = {"rows": rows}
+    output = {"token": _SQL_TOKEN, "rows": rows}
 except BaseException as exc:
-    output = {"error": f"{type(exc).__name__}: {exc}"}
+    output = {"token": _SQL_TOKEN, "error": f"{type(exc).__name__}: {exc}"}
 finally:
     conn.close()
 
-with open("sql_results.json", "w", encoding="utf-8") as fh:
+with open(_SQL_RESULT_FILE, "w", encoding="utf-8") as fh:
     json.dump(output, fh)
 """
 
@@ -116,23 +153,50 @@ def _minimal_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k in keep}
 
 
+def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Terminate a timed-out subprocess and its spawned children on Windows and POSIX."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    else:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    try:
+        proc.kill()
+        proc.communicate(timeout=2)
+    except Exception:
+        pass
+
+
 def _run_subprocess(cmd: list[str], cwd: Path, timeout_s: float) -> tuple[int, bool, str]:
-    """Run a subprocess in an isolated temp directory and terminate cleanly on timeout."""
-    proc = subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        env=_minimal_env(),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    """Run a subprocess in an isolated temp directory and kill its process tree on timeout."""
+    popen_kwargs: dict[str, Any] = {
+        "cwd": cwd,
+        "env": _minimal_env(),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
     try:
         _stdout, stderr = proc.communicate(timeout=timeout_s)
         return proc.returncode, False, stderr or ""
     except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.communicate()
+        _kill_process_tree(proc)
         return 124, True, ""
 
 
@@ -186,7 +250,10 @@ def _verify_python(candidate_output: str, verifier_spec: dict[str, Any], timeout
     if not func_name:
         return VerificationResult(passed=False, exit_code=1, error_summary="Missing verifier_spec['func_name'].")
     tests = _normalize_python_tests(raw_tests)
+    if not tests:
+        return VerificationResult(passed=False, exit_code=1, error_summary="No test cases defined in verifier_spec['tests'].")
     calls = [{"args": args, "kwargs": kwargs} for args, kwargs, _ in tests]
+    token = secrets.token_hex(16)
 
     with tempfile.TemporaryDirectory() as tmp:
         tmpdir = Path(tmp)
@@ -195,22 +262,27 @@ def _verify_python(candidate_output: str, verifier_spec: dict[str, Any], timeout
         (tmpdir / "harness.py").write_text(_PYTHON_HARNESS, encoding="utf-8")
 
         returncode, timed_out, stderr = _run_subprocess(
-            [sys.executable, "-I", "harness.py", str(timeout_s)], tmpdir, timeout_s
+            [sys.executable, "-I", "harness.py", str(timeout_s), token], tmpdir, timeout_s
         )
         if timed_out:
             msg = f"Timed out after {timeout_s} s (possible infinite loop)."
             return VerificationResult(passed=False, exit_code=124, timed_out=True, error_summary=msg, details=msg)
 
-        results_path = tmpdir / "results.json"
+        results_path = tmpdir / f"results_{token}.json"
         if not results_path.exists():
-            msg = "Candidate crashed the sandbox process before producing results."
+            msg = "Candidate crashed or exited the sandbox process before verification completed."
             return VerificationResult(passed=False, exit_code=returncode or 1, error_summary=msg, details=stderr[:500])
 
         try:
-            results = json.loads(results_path.read_text(encoding="utf-8"))
+            payload = json.loads(results_path.read_text(encoding="utf-8"))
         except ValueError:
             msg = "Sandbox produced malformed output."
             return VerificationResult(passed=False, exit_code=1, error_summary=msg)
+
+        if not isinstance(payload, dict) or payload.get("token") != token or not isinstance(payload.get("results"), list):
+            msg = "Sandbox result token verification failed."
+            return VerificationResult(passed=False, exit_code=1, error_summary=msg)
+        results = payload["results"]
 
     if len(results) == 1 and len(tests) > 1 and "error" in results[0]:
         msg = _ADDR_RE.sub("0x?", str(results[0]["error"]))
@@ -313,6 +385,7 @@ def _verify_sql(candidate_output: str, verifier_spec: dict[str, Any], timeout_s:
     expected_rows = [list(r) for r in verifier_spec.get("expected_rows", [])]
     ordered = bool(verifier_spec.get("ordered", False))
     read_only = bool(verifier_spec.get("read_only", True))
+    token = secrets.token_hex(16)
 
     with tempfile.TemporaryDirectory() as tmp:
         tmpdir = Path(tmp)
@@ -321,18 +394,20 @@ def _verify_sql(candidate_output: str, verifier_spec: dict[str, Any], timeout_s:
         (tmpdir / "sql_harness.py").write_text(_SQL_HARNESS, encoding="utf-8")
 
         returncode, timed_out, stderr = _run_subprocess(
-            [sys.executable, "-I", "sql_harness.py", str(timeout_s)], tmpdir, timeout_s
+            [sys.executable, "-I", "sql_harness.py", str(timeout_s), token], tmpdir, timeout_s
         )
         if timed_out:
             msg = f"SQL execution timed out after {timeout_s} s."
             return VerificationResult(passed=False, exit_code=124, timed_out=True, error_summary=msg, details=msg)
 
-        res_path = tmpdir / "sql_results.json"
+        res_path = tmpdir / f"sql_results_{token}.json"
         if not res_path.exists():
             msg = "SQL sandbox crashed before returning query results."
             return VerificationResult(passed=False, exit_code=returncode or 1, error_summary=msg, details=stderr[:500])
 
         result = json.loads(res_path.read_text(encoding="utf-8"))
+        if not isinstance(result, dict) or result.get("token") != token:
+            return VerificationResult(passed=False, exit_code=1, error_summary="SQL sandbox token verification failed.")
 
     if "error" in result:
         err = str(result["error"])

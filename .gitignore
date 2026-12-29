@@ -10,3 +10,4 @@ graphify-out/
 evaluation/results/*.png
 evaluation/results/*.csv
 evaluation/results/*.json
+evaluation/results/*.jsonl

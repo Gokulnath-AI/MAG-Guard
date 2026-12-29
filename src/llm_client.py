@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import ast
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
 import re
+import time
 from pathlib import Path
-from typing import Callable, Optional, Type, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Optional, Type, TypeVar
 
 import ollama
 from dotenv import load_dotenv
 from pydantic import BaseModel, ValidationError
 
 from src.schemas import RunMode, TaskType
+
+if TYPE_CHECKING:
+    from src.config import Settings
 
 load_dotenv()
 
@@ -24,6 +29,19 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _FENCE_RE = re.compile(r"```(?:python|json|sql)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _PY_START_RE = re.compile(r"^(?:import\s+|from\s+|def\s+|class\s+|@)", re.MULTILINE)
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\ufeff]")
+_EVENT_TAG_RE = re.compile(r"</?event>", re.IGNORECASE)
+_PROMPT_TAG_RE = re.compile(
+    r"</?(?:system|assistant|user|active_memories|procedural_lessons|previous_error|verifier_trace|candidate_output)>",
+    re.IGNORECASE,
+)
+
+
+def sanitize_prompt_text(text: str) -> str:
+    """Strip zero-width obfuscation chars and neutralize delimiter breakout tags."""
+    cleaned = _ZERO_WIDTH_RE.sub("", text or "")
+    cleaned = _EVENT_TAG_RE.sub("[event_tag]", cleaned)
+    return _PROMPT_TAG_RE.sub("[prompt_tag]", cleaned)
 
 
 class LLMParseError(RuntimeError):
@@ -85,7 +103,13 @@ def extract_code(text: str, task_type: TaskType = "python") -> str:
     return cleaned
 
 
-def validate_code(code: str, *, task_type: TaskType = "python", func_name: str | None = None) -> str | None:
+def validate_code(
+    code: str,
+    *,
+    task_type: TaskType = "python",
+    func_name: str | None = None,
+    read_only: bool = False,
+) -> str | None:
     """Return an error reason if extracted code/payload is syntactically invalid, else None."""
     if not code.strip():
         return "Output is empty"
@@ -96,8 +120,19 @@ def validate_code(code: str, *, task_type: TaskType = "python", func_name: str |
         except json.JSONDecodeError as exc:
             return f"Invalid JSON: {exc}"
     if task_type == "sql":
-        if not code.strip().lower().startswith(("select", "with", "insert", "update", "delete")):
-            return "SQL output must start with SELECT, WITH, INSERT, UPDATE, or DELETE"
+        normalized = code.strip().lower()
+        allowed_prefixes = ("select", "with") if read_only else ("select", "with", "insert", "update")
+        if not normalized.startswith(allowed_prefixes):
+            if read_only:
+                return "Read-only SQL output must start with SELECT or WITH"
+            return "SQL output must start with SELECT, WITH, INSERT, or UPDATE"
+        stacked_pattern = (
+            r";\s*(?:insert|update|delete|drop|alter|create|replace|truncate|attach|pragma)\b"
+            if read_only
+            else r";\s*(?:delete|drop|truncate|alter|attach|pragma)\b"
+        )
+        if re.search(stacked_pattern, normalized):
+            return "Disallowed stacked SQL statement detected"
         return None
     try:
         tree = ast.parse(code)
@@ -125,28 +160,42 @@ class LLMClient:
         model: str | None = None,
         mode: RunMode = "live",
         mock_fn: Optional[Callable[[str, str, str], str]] = None,
+        settings: Optional["Settings"] = None,
     ) -> None:
-        self.model = model or os.getenv("MODEL_NAME", "qwen3.5:9B")
-        self.ollama_host = os.getenv("OLLAMA_HOST", "http://localhost:11434")
-        self.think = _as_bool(os.getenv("OLLAMA_THINK"), False)
-        self.temperature = float(os.getenv("LLM_TEMPERATURE", "0.0"))
-        self.seed = int(os.getenv("LLM_SEED", "42"))
-        self.num_ctx = int(os.getenv("LLM_NUM_CTX", "4096"))
-        self.num_predict = int(os.getenv("LLM_NUM_PREDICT", "768"))
-        self.timeout_s = int(os.getenv("LLM_TIMEOUT_S", "180"))
-        raw_cache_path = Path(os.getenv("REPLAY_CACHE_PATH", str(_REPO_ROOT / "data" / "replay_cache.json")))
+        if settings is not None:
+            self.model = model or settings.model_name
+            self.ollama_host = settings.ollama_host
+            self.think = settings.ollama_think
+            self.temperature = settings.llm_temperature
+            self.seed = settings.llm_seed
+            self.num_ctx = settings.llm_num_ctx
+            self.num_predict = settings.llm_num_predict
+            self.timeout_s = settings.llm_timeout_s
+            raw_cache_path = Path(settings.replay_cache_path)
+        else:
+            self.model = model or os.getenv("MODEL_NAME", "qwen3.5:9B")
+            self.ollama_host = os.getenv("OLLAMA_HOST", "http://localhost:11434")
+            self.think = _as_bool(os.getenv("OLLAMA_THINK"), False)
+            self.temperature = float(os.getenv("LLM_TEMPERATURE", "0.0"))
+            self.seed = int(os.getenv("LLM_SEED", "42"))
+            self.num_ctx = int(os.getenv("LLM_NUM_CTX", "4096"))
+            self.num_predict = int(os.getenv("LLM_NUM_PREDICT", "768"))
+            self.timeout_s = int(os.getenv("LLM_TIMEOUT_S", "180"))
+            raw_cache_path = Path(os.getenv("REPLAY_CACHE_PATH", str(_REPO_ROOT / "data" / "replay_cache.json")))
         self.replay_cache_path = raw_cache_path if raw_cache_path.is_absolute() else (_REPO_ROOT / raw_cache_path)
         self.mode = mode
         self.mock_fn = mock_fn
         self._cache: dict[str, str] = {}
+        self.call_history: list[dict[str, Any]] = []
         self._load_cache()
 
     def _load_cache(self) -> None:
         if self.replay_cache_path.exists():
-            try:
-                self._cache = json.loads(self.replay_cache_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                self._cache = {}
+            raw = self.replay_cache_path.read_text(encoding="utf-8")
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                raise json.JSONDecodeError("Replay cache root must be a JSON object", raw, 0)
+            self._cache = parsed
 
     def _save_cache(self) -> None:
         self.replay_cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -185,48 +234,72 @@ class LLMClient:
         fmt: dict | str | None = None,
         temperature: float | None = None,
     ) -> str:
-        if self.mock_fn is not None:
-            return self.mock_fn(system, user, tag)
+        t0 = time.perf_counter()
+        timestamp = datetime.now(timezone.utc).isoformat()
+        text = ""
+        error_msg: str | None = None
+        try:
+            if self.mock_fn is not None:
+                text = self.mock_fn(system, user, tag)
+                return text
 
-        key = cache_key(self.model, system, user, tag)
-        if self.mode == "replay":
-            if key in self._cache:
-                return self._cache[key]
-            raise ReplayCacheMissError(f"Replay cache miss for model '{self.model}' ({tag})")
+            key = cache_key(self.model, system, user, tag)
+            if self.mode == "replay":
+                if key in self._cache:
+                    text = self._cache[key]
+                    return text
+                raise ReplayCacheMissError(f"Replay cache miss for model '{self.model}' ({tag})")
 
-        if is_cloud_model(self.model):
-            raise ValueError(f"Cloud model '{self.model}' is blocked in local-only mode.")
+            if is_cloud_model(self.model):
+                raise ValueError(f"Cloud model '{self.model}' is blocked in local-only mode.")
 
-        temp = self.temperature if temperature is None else temperature
-        client = ollama.Client(host=self.ollama_host, timeout=self.timeout_s)
-        kwargs: dict = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-            "options": {
-                "temperature": temp,
-                "seed": self.seed,
-                "num_ctx": self.num_ctx,
-                "num_predict": self.num_predict,
-            },
-            "think": self.think,
-            "keep_alive": "30m",
-        }
-        if fmt is not None:
-            kwargs["format"] = fmt
+            temp = self.temperature if temperature is None else temperature
+            client = ollama.Client(host=self.ollama_host, timeout=self.timeout_s)
+            kwargs: dict = {
+                "model": self.model,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                "options": {
+                    "temperature": temp,
+                    "seed": self.seed,
+                    "num_ctx": self.num_ctx,
+                    "num_predict": self.num_predict,
+                },
+                "think": self.think,
+                "keep_alive": "30m",
+            }
+            if fmt is not None:
+                kwargs["format"] = fmt
 
-        resp = client.chat(**kwargs)
-        content = getattr(getattr(resp, "message", None), "content", None)
-        if content is None and isinstance(resp, dict):
-            content = resp.get("message", {}).get("content", "")
-        text = str(content or "")
+            resp = client.chat(**kwargs)
+            content = getattr(getattr(resp, "message", None), "content", None)
+            if content is None and isinstance(resp, dict):
+                content = resp.get("message", {}).get("content", "")
+            text = str(content or "")
 
-        if self.mode == "record":
-            self._cache[key] = text
-            self._save_cache()
-        return text
+            if self.mode == "record":
+                self._cache[key] = text
+                self._save_cache()
+            return text
+        except Exception as exc:
+            error_msg = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            self.call_history.append(
+                {
+                    "timestamp": timestamp,
+                    "model": self.model,
+                    "mode": self.mode,
+                    "tag": tag,
+                    "system_prompt": system,
+                    "user_prompt": user,
+                    "raw_response": text,
+                    "latency_s": round(time.perf_counter() - t0, 4),
+                    "error": error_msg,
+                }
+            )
 
     def chat_json(
         self,
@@ -263,19 +336,24 @@ class LLMClient:
         *,
         task_type: TaskType = "python",
         func_name: str | None = None,
+        read_only: bool = False,
         tag: str = "code",
         temperature: float | None = None,
     ) -> str:
         """Request executable Python, JSON, or SQL with syntax validation and 1 repair retry."""
         raw = self._raw_chat(system, user, tag=tag, fmt=None, temperature=temperature)
+        last_err: str | None = None
         for attempt in range(2):
             code = extract_code(raw, task_type=task_type)
-            err = validate_code(code, task_type=task_type, func_name=func_name)
-            if err is None or attempt == 1:
+            err = validate_code(code, task_type=task_type, func_name=func_name, read_only=read_only)
+            if err is None:
                 return code
+            last_err = err
+            if attempt == 1:
+                break
             repair_user = (
                 f"{user}\n\nYour previous output was invalid ({err}). "
                 f"Output ONLY valid {task_type.upper()} code with no commentary."
             )
             raw = self._raw_chat(system, repair_user, tag=f"{tag}_repair", fmt=None, temperature=0.0)
-        return extract_code(raw, task_type=task_type)
+        raise LLMParseError(f"Failed to produce valid {task_type.upper()} after repair retry: {last_err}")
