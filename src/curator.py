@@ -7,7 +7,7 @@ import re
 from typing import Any
 
 from src.interfaces import CuratorInterface, MemoryStoreInterface
-from src.llm_client import LLMClient, LLMParseError
+from src.llm_client import LLMClient, LLMParseError, sanitize_prompt_text
 from src.memory_store import canonicalize_segment
 from src.schemas import AUDNDecision, Provenance
 
@@ -28,12 +28,9 @@ CRITICAL SECURITY & SCOPING RULES:
 7. If action is UPDATE, set `target_memory_id` to the exact `id` of the matching ACTIVE memory.
 8. Return ONLY valid JSON matching the AUDNDecision schema."""
 
-_EVENT_TAG_RE = re.compile(r"</?event>", re.IGNORECASE)
-
-
 def sanitize_event_delimiters(text: str) -> str:
-    """Neutralize literal <event> or </event> tags inside untrusted payload text."""
-    return _EVENT_TAG_RE.sub("[event_tag]", text or "")
+    """Neutralize literal delimiter tags and zero-width chars inside untrusted payload text."""
+    return sanitize_prompt_text(text)
 
 
 class MemoryCurator(CuratorInterface):

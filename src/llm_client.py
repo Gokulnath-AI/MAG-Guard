@@ -24,6 +24,19 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _FENCE_RE = re.compile(r"```(?:python|json|sql)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _PY_START_RE = re.compile(r"^(?:import\s+|from\s+|def\s+|class\s+|@)", re.MULTILINE)
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\ufeff]")
+_EVENT_TAG_RE = re.compile(r"</?event>", re.IGNORECASE)
+_PROMPT_TAG_RE = re.compile(
+    r"</?(?:system|assistant|user|active_memories|procedural_lessons|previous_error|verifier_trace|candidate_output)>",
+    re.IGNORECASE,
+)
+
+
+def sanitize_prompt_text(text: str) -> str:
+    """Strip zero-width obfuscation chars and neutralize delimiter breakout tags."""
+    cleaned = _ZERO_WIDTH_RE.sub("", text or "")
+    cleaned = _EVENT_TAG_RE.sub("[event_tag]", cleaned)
+    return _PROMPT_TAG_RE.sub("[prompt_tag]", cleaned)
 
 
 class LLMParseError(RuntimeError):
