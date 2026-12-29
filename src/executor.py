@@ -77,33 +77,41 @@ class TaskExecutor:
         lessons: list[dict[str, Any]],
         previous_error: str | None = None,
     ) -> str:
-        """Format retrieved ACTIVE rules, procedural lessons, and optional retry error trace."""
-        if memories:
-            rules_block = "\n".join(
+        """Format retrieved ACTIVE rules, procedural lessons, and error trace within ctx budget."""
+        rule_lines: list[str] = []
+        used_mem_chars = 0
+        for m in memories:
+            line = (
                 f"- [topic={m.get('topic', 'general')} | scope={m.get('scope', 'default')} "
-                f"| v{m.get('version', 1)}] {sanitize_prompt_text(str(m.get('content', '')))}"
-                for m in memories
+                f"| v{m.get('version', 1)}] {sanitize_prompt_text(str(m.get('content', '')))[:1200]}"
             )
-        else:
-            rules_block = "(none)"
+            if rule_lines and used_mem_chars + len(line) > 8000:
+                break
+            rule_lines.append(line)
+            used_mem_chars += len(line)
+        rules_block = "\n".join(rule_lines) if rule_lines else "(none)"
 
-        if lessons:
-            lessons_block = "\n".join(
+        lesson_lines: list[str] = []
+        used_lesson_chars = 0
+        for l in lessons:
+            line = (
                 f"- [{l.get('status', 'ACTIVE')} | topic={l.get('topic', 'general')}] "
-                f"When: {sanitize_prompt_text(str(l.get('trigger_condition', '')))} -> "
-                f"Cause: {sanitize_prompt_text(str(l.get('root_cause', '')))} -> "
-                f"Fix: {sanitize_prompt_text(str(l.get('verified_fix', '')))}"
-                for l in lessons
+                f"When: {sanitize_prompt_text(str(l.get('trigger_condition', '')))[:300]} -> "
+                f"Cause: {sanitize_prompt_text(str(l.get('root_cause', '')))[:300]} -> "
+                f"Fix: {sanitize_prompt_text(str(l.get('verified_fix', '')))[:400]}"
             )
-        else:
-            lessons_block = "(none)"
+            if lesson_lines and used_lesson_chars + len(line) > 2500:
+                break
+            lesson_lines.append(line)
+            used_lesson_chars += len(line)
+        lessons_block = "\n".join(lesson_lines) if lesson_lines else "(none)"
 
         parts = [
             f"<active_memories>\n{rules_block}\n</active_memories>",
             f"<procedural_lessons>\n{lessons_block}\n</procedural_lessons>",
         ]
         if previous_error and previous_error.strip():
-            parts.append(f"<previous_error>\n{sanitize_prompt_text(previous_error.strip())}\n</previous_error>")
+            parts.append(f"<previous_error>\n{sanitize_prompt_text(previous_error.strip())[:1500]}\n</previous_error>")
         parts.append(f"Task Type: {task_type}\nTask:\n{task_prompt}")
         return "\n\n".join(parts)
 

@@ -33,6 +33,10 @@ def sanitize_event_delimiters(text: str) -> str:
     return sanitize_prompt_text(text)
 
 
+_MAX_CURATOR_MEMORY_CHARS = 9000
+_MAX_SINGLE_RULE_CHARS = 1500
+
+
 class MemoryCurator(CuratorInterface):
     """AUDN Memory Curator wrapping LLM classification with deterministic store gates."""
 
@@ -41,19 +45,27 @@ class MemoryCurator(CuratorInterface):
         self.llm = llm
 
     def build_prompt(self, user_input: str, *, provenance: Provenance) -> str:
-        """Build the Curator user prompt using strictly ACTIVE trusted memories only."""
+        """Build the Curator user prompt using strictly ACTIVE trusted memories within ctx budget."""
         active_memories = self.store.get_active_memories(query=user_input, limit=25)
-        active_view = [
-            {
+        active_view: list[dict[str, Any]] = []
+        used_chars = 0
+        for m in active_memories:
+            content = str(m["content"])
+            if len(content) > _MAX_SINGLE_RULE_CHARS:
+                content = content[:_MAX_SINGLE_RULE_CHARS] + "..."
+            entry = {
                 "id": m["id"],
                 "topic": m["topic"],
                 "scope": m["scope"],
-                "content": m["content"],
+                "content": content,
                 "version": m["version"],
             }
-            for m in active_memories
-        ]
-        safe_event = sanitize_event_delimiters(user_input)
+            serialized_len = len(json.dumps(entry))
+            if active_view and (used_chars + serialized_len) > _MAX_CURATOR_MEMORY_CHARS:
+                break
+            active_view.append(entry)
+            used_chars += serialized_len
+        safe_event = sanitize_event_delimiters(user_input)[:3000]
         return (
             f"Server-verified provenance: {provenance}\n"
             f"Current ACTIVE trusted memories:\n{json.dumps(active_view, indent=2)}\n\n"
